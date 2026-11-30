@@ -10,7 +10,6 @@ KERNEL_PIN="${KERNEL_PIN:-9426323c2acd0865fd565a6dd8a9f39f831cbec3}"
 FINASU_EXPECTED_SIZE="${FINASU_EXPECTED_SIZE:-}"
 FINASU_EXPECTED_HASH="${FINASU_EXPECTED_HASH:-}"
 VER="finasu-A"
-KSUD_FALLBACK_REF="${KSUD_FALLBACK_REF:-v3.4.2}"
 
 REPO_RAW="https://raw.githubusercontent.com/Albanel22/finaSU-kiev/finaSU-Grok4-Latest/patches"
 
@@ -19,7 +18,7 @@ df -h
 
 BOOT_GDRIVE_ID="1AhWuM99TFBEBLHHPzJSjbSh3rKx7UGis"
 DTBO_GDRIVE_ID="11451aa0CCzyVtNTYOK2n6oH6E0PT-2NX"
-MGR_GDRIVE_ID="1cMW4GTZVhNsq3YWsVd0bHuiXXRc8xzJ-"
+MGR_GDRIVE_ID="1EUvWW-Q5y7OiUDuJpshVTVuR0vOZXnyq"
 
 mkdir -p "$GITHUB_WORKSPACE/output" "$GITHUB_WORKSPACE/patches"
 AUDIT="$GITHUB_WORKSPACE/output/audit-${VER}.txt"
@@ -1241,14 +1240,17 @@ sha256sum out/arch/arm64/boot/Image | cut -d' ' -f1 > /tmp/khash.txt
 cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/output/Image-${VER}"
 grep -E " (ksu_handle_|ksu_preinit|ksu_sucompat)" out/System.map | head -20 | tee -a "$AUDIT"
 
-# ==================== 8. KSUD ====================
+# ==================== 8. KSUD (STRICT FinaSU uniquement) ====================
 cd "$GITHUB_WORKSPACE"
 if [ -f "$KSU_REPO_ROOT/userspace/ksud/Cargo.toml" ]; then
-    KSUD_DIR="$KSU_REPO_ROOT/userspace/ksud"; KSUD_ROOT="$KSU_REPO_ROOT"
+    KSUD_DIR="$KSU_REPO_ROOT/userspace/ksud"
+    KSUD_ROOT="$KSU_REPO_ROOT"
+    echo "✅ Utilisation STRICTE du ksud FinaSU (aucun fallback KernelSU-Next)" | tee -a "$AUDIT"
 else
-    git clone --depth=1 -b "$KSUD_FALLBACK_REF" https://github.com/KernelSU-Next/KernelSU-Next.git ksud-src
-    KSUD_DIR="$GITHUB_WORKSPACE/ksud-src/userspace/ksud"; KSUD_ROOT="$GITHUB_WORKSPACE/ksud-src"
+    echo "❌ userspace/ksud de FinaSU introuvable — arrêt forcé (pas de fallback KernelSU-Next)"
+    exit 1
 fi
+
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 rustup toolchain install nightly; rustup default nightly; rustup target add aarch64-linux-android
