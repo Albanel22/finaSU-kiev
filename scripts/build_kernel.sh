@@ -1099,6 +1099,91 @@ if os.path.isfile(p):
     else:
         print("  ℹ️ fs/exec.c : preinit déjà présent")
 
+# ===== FIX 14 : path_hide.c — open_how / RESOLVE_* absents avant 5.6 =====
+p = os.path.join(KS, "feature/path_hide.c")
+if os.path.isfile(p):
+    c = read(p)
+    if "KSU_PATH_HIDE_OPENAT2_419" not in c:
+        # 1. Stub struct open_how + constantes manquantes pour < 5.6
+        stub = r'''
+/* KSU_PATH_HIDE_OPENAT2_419 — compat 4.19 (openat2 n'existe pas avant 5.6) */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
+#ifndef _KSU_OPEN_HOW_STUB
+#define _KSU_OPEN_HOW_STUB
+struct open_how {
+	__u64 flags;
+	__u64 mode;
+	__u64 resolve;
+};
+#ifndef OPEN_HOW_SIZE_VER0
+#define OPEN_HOW_SIZE_VER0 sizeof(struct open_how)
+#endif
+/* Flags RESOLVE_* / LOOKUP_* absents → no-op */
+#ifndef RESOLVE_NO_XDEV
+#define RESOLVE_NO_XDEV         0x01
+#endif
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS   0x02
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS     0x04
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH         0x08
+#endif
+#ifndef RESOLVE_IN_ROOT
+#define RESOLVE_IN_ROOT         0x10
+#endif
+#ifndef RESOLVE_CACHED
+#define RESOLVE_CACHED          0x20
+#endif
+#ifndef LOOKUP_NO_XDEV
+#define LOOKUP_NO_XDEV          0
+#endif
+#ifndef LOOKUP_NO_MAGICLINKS
+#define LOOKUP_NO_MAGICLINKS    0
+#endif
+#ifndef LOOKUP_NO_SYMLINKS
+#define LOOKUP_NO_SYMLINKS      0
+#endif
+#ifndef LOOKUP_BENEATH
+#define LOOKUP_BENEATH          0
+#endif
+#ifndef LOOKUP_IN_ROOT
+#define LOOKUP_IN_ROOT          0
+#endif
+#ifndef LOOKUP_CACHED
+#define LOOKUP_CACHED           0
+#endif
+#endif /* _KSU_OPEN_HOW_STUB */
+#endif /* < 5.6 */
+'''
+        # Insérer le stub juste après le dernier #include de version.h (ou après les includes)
+        if '#include <linux/version.h>' in c:
+            c = c.replace(
+                '#include <linux/version.h>',
+                '#include <linux/version.h>\n' + stub,
+                1
+            )
+        else:
+            # fallback : après le premier bloc d'includes
+            idx = c.find('#include "util.h"')
+            if idx >= 0:
+                end = c.find('\n', idx) + 1
+                c = c[:end] + stub + c[end:]
+            else:
+                c = stub + c
+
+        # 2. (optionnel mais propre) — dans ph_path_is_marked, les flags
+        #    RESOLVE_* sont maintenant définis à 0 sur 4.19, donc le code
+        #    compile et les tests `how->resolve & RESOLVE_xxx` sont simplement
+        #    toujours faux. Aucune autre modification de la fonction n'est
+        #    nécessaire.
+
+        write(p, c)
+        total += 1
+        print("  ✅ path_hide.c : stub open_how + RESOLVE_*/LOOKUP_* pour 4.19")
+
 print(f"  ✅ portage 4.19 : {total} fichier(s)")
 FIXEOF
 
