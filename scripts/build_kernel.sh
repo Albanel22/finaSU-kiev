@@ -1182,6 +1182,53 @@ struct open_how {
         total += 1
         print("  ✅ path_hide.c : stub open_how + RESOLVE_* + __NR_openat2 pour 4.19")
 		
+# ===== FIX 15 : stub susfs_is_fuse_dirent_sus_path (absent du port SUSFS 4.19) =====
+# path_hide.c le référence sous CONFIG_KSU_SUSFS_SUS_PATH.
+# On fournit un weak stub qui retourne toujours false (= "pas sus").
+p = os.path.join(KS, "feature/path_hide.c")
+if os.path.isfile(p):
+    c = read(p)
+    if "KSU_SUSFS_FUSE_DIRENT_STUB_419" not in c:
+        stub = r'''
+/* KSU_SUSFS_FUSE_DIRENT_STUB_419 */
+#if defined(CONFIG_KSU_SUSFS_SUS_PATH)
+#include <linux/fs.h>
+__attribute__((weak)) bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino)
+{
+	(void)sb;
+	(void)ino;
+	return false;
+}
+#endif
+'''
+        # Insérer juste après le marqueur openat2 (ou après version.h)
+        if "KSU_PATH_HIDE_OPENAT2_419" in c:
+            # après le bloc openat2
+            marker = "KSU_PATH_HIDE_OPENAT2_419"
+            idx = c.find(marker)
+            # trouver la fin du #endif correspondant au bloc
+            end_if = c.find("#endif /* < 5.6 */", idx)
+            if end_if < 0:
+                end_if = c.find("#endif", idx)
+            if end_if >= 0:
+                end_line = c.find("\n", end_if) + 1
+                c = c[:end_line] + stub + c[end_line:]
+            else:
+                c = stub + c
+        elif '#include <linux/version.h>' in c:
+            c = c.replace(
+                '#include <linux/version.h>',
+                '#include <linux/version.h>\n' + stub,
+                1
+            )
+        else:
+            c = stub + c
+
+        write(p, c)
+        total += 1
+        print("  ✅ path_hide.c : weak stub susfs_is_fuse_dirent_sus_path pour 4.19")
+
+		
 print(f"  ✅ portage 4.19 : {total} fichier(s)")
 FIXEOF
 
