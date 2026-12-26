@@ -1099,12 +1099,11 @@ if os.path.isfile(p):
     else:
         print("  ℹ️ fs/exec.c : preinit déjà présent")
 
-# ===== FIX 14 : path_hide.c — open_how / RESOLVE_* absents avant 5.6 =====
+# ===== FIX 14 : path_hide.c — open_how / RESOLVE_* / __NR_openat2 absents avant 5.6 =====
 p = os.path.join(KS, "feature/path_hide.c")
 if os.path.isfile(p):
     c = read(p)
     if "KSU_PATH_HIDE_OPENAT2_419" not in c:
-        # 1. Stub struct open_how + constantes manquantes pour < 5.6
         stub = r'''
 /* KSU_PATH_HIDE_OPENAT2_419 — compat 4.19 (openat2 n'existe pas avant 5.6) */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
@@ -1155,10 +1154,16 @@ struct open_how {
 #ifndef LOOKUP_CACHED
 #define LOOKUP_CACHED           0
 #endif
+/* Numéros de syscall absents sur 4.19 */
+#ifndef __NR_openat2
+#define __NR_openat2            437   /* valeur arm64 moderne, juste pour compiler */
+#endif
+#ifndef __NR_openat2_time32
+#define __NR_openat2_time32     437
+#endif
 #endif /* _KSU_OPEN_HOW_STUB */
 #endif /* < 5.6 */
 '''
-        # Insérer le stub juste après le dernier #include de version.h (ou après les includes)
         if '#include <linux/version.h>' in c:
             c = c.replace(
                 '#include <linux/version.h>',
@@ -1166,7 +1171,6 @@ struct open_how {
                 1
             )
         else:
-            # fallback : après le premier bloc d'includes
             idx = c.find('#include "util.h"')
             if idx >= 0:
                 end = c.find('\n', idx) + 1
@@ -1174,16 +1178,10 @@ struct open_how {
             else:
                 c = stub + c
 
-        # 2. (optionnel mais propre) — dans ph_path_is_marked, les flags
-        #    RESOLVE_* sont maintenant définis à 0 sur 4.19, donc le code
-        #    compile et les tests `how->resolve & RESOLVE_xxx` sont simplement
-        #    toujours faux. Aucune autre modification de la fonction n'est
-        #    nécessaire.
-
         write(p, c)
         total += 1
-        print("  ✅ path_hide.c : stub open_how + RESOLVE_*/LOOKUP_* pour 4.19")
-
+        print("  ✅ path_hide.c : stub open_how + RESOLVE_* + __NR_openat2 pour 4.19")
+		
 print(f"  ✅ portage 4.19 : {total} fichier(s)")
 FIXEOF
 
