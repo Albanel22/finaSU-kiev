@@ -1026,43 +1026,6 @@ for dp,dn,fn in os.walk(KS):
             c=c.replace('#include <linux/minmax.h>','/* KSU_MINMAX_COMPAT */\n#include <linux/kernel.h>',1)
             write(p,c); total+=1
 
-# FIX 12 : selinux_hide.c
-p = os.path.join(KS,"feature/selinux_hide.c")
-if os.path.isfile(p):
-    c=read(p); o=c
-    compat=("/* ==== Compat 4.19 ==== */\n#include <linux/version.h>\n"
-      "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
-      "#define KSU_SELINUX_HIDE_BACKUP 0\nstruct selinux_policy *backup_sepolicy;\n"
-      "#define symtab_search(s,name) hashtab_search(&(s)->table, name)\n"
-      "#define ksu_status_lock()   mutex_lock(&selinux_state.ss->status_lock)\n"
-      "#define ksu_status_unlock() mutex_unlock(&selinux_state.ss->status_lock)\n"
-      "#define ksu_status_page     (selinux_state.ss->status_page)\n#else\n"
-      "#define KSU_SELINUX_HIDE_BACKUP 1\n"
-      "#define ksu_status_lock()   mutex_lock(&selinux_state.status_lock)\n"
-      "#define ksu_status_unlock() mutex_unlock(&selinux_state.status_lock)\n"
-      "#define ksu_status_page     (selinux_state.status_page)\n#endif\n\n")
-    if 'KSU_SELINUX_HIDE_BACKUP' not in c:
-        c=c.replace('static DEFINE_MUTEX(selinux_hide_mutex);', compat+'static DEFINE_MUTEX(selinux_hide_mutex);',1)
-    c=c.replace('mutex_lock(&selinux_state.status_lock);','ksu_status_lock();')
-    c=c.replace('mutex_unlock(&selinux_state.status_lock);','ksu_status_unlock();')
-    c=c.replace('selinux_state.status_page','ksu_status_page')
-    od="void ksu_selinux_hide_drop_backup_if_unused()\n{\n    mutex_lock(&selinux_hide_mutex);"
-    nd="void ksu_selinux_hide_drop_backup_if_unused()\n{\n#if KSU_SELINUX_HIDE_BACKUP\n    mutex_lock(&selinux_hide_mutex);"
-    if od in c and nd not in c: c=c.replace(od,nd,1)
-    ot="    mutex_unlock(&selinux_hide_mutex);\n}\n\n/*\n * Caveat:  Mutates scontext."
-    nt="    mutex_unlock(&selinux_hide_mutex);\n#endif\n}\n\n#if KSU_SELINUX_HIDE_BACKUP\n/*\n * Caveat:  Mutates scontext."
-    if ot in c and nt not in c: c=c.replace(ot,nt,1)
-    stub=("\n#else\n\nstatic int security_context_to_sid_with_policy(struct selinux_policy *p, const char *s, u32 sl,\n"
-      "    u32 *sid, u32 dsid, gfp_t g, u32 *osid, int *orc)\n{\n    if (osid) *osid = SECSID_NULL;\n"
-      "    if (orc) *orc = -EOPNOTSUPP;\n    return -EOPNOTSUPP;\n}\n\n"
-      "static int security_sid_to_context_with_policy(struct selinux_policy *p, u32 sid, char **s, u32 *sl)\n"
-      "{\n    if (s) *s = NULL;\n    *sl = 0;\n    return -EOPNOTSUPP;\n}\n\n"
-      "static void security_compute_av_user_with_policy(struct selinux_policy *p, u32 ssid, u32 tsid, u16 tc, struct av_decision *avd)\n"
-      "{\n    avd->allowed = 0; avd->auditallow = 0; avd->auditdeny = 0xffffffff; avd->seqno = 0; avd->flags = 0;\n}\n"
-      "#endif /* KSU_SELINUX_HIDE_BACKUP */\n")
-    if 'KSU_SELINUX_HIDE_BACKUP' in c and 'ksu_status_lock();' in c and not c.rstrip().endswith('#endif /* KSU_SELINUX_HIDE_BACKUP */'):
-        c=c.rstrip('\n')+'\n'+stub
-    if c!=o: write(p,c); total+=1; print("  ✅ selinux_hide.c 4.19")
 
 # ===== FIX 13 : INJECTION DES 2 HOOKS PREINIT =====
 p = os.path.join(KR,"fs/exec.c")
@@ -1348,132 +1311,37 @@ struct selinux_policy {
         total += 1
         print("  ✅ sepolicy.c : struct selinux_policy minimale + type_val guards (4.19)")
 
-# ===== FIX 17 : selinux_hide.c — hashtab & / policy / sidtab 4.19 =====
-p = os.path.join(KS, "feature/selinux_hide.c")
-if os.path.isfile(p):
-    c = read(p)
-
-    # Retirer l'ancien inject cassé (statement-expression + #if dedans)
-    if "KSU_SELINUX_HIDE_419_POLICY" in c:
-        # Rebuild from clean sources each CI run → file is fresh from git;
-        # only avoid re-injecting the broken rcu macro.
-        pass
-
-    if "KSU_SELINUX_HIDE_419_V2" not in c:
-        inject = r'''
-/* KSU_SELINUX_HIDE_419_V2 */
-#include <linux/version.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-#ifndef KSU_SEPOLICY_STRUCT_DEFINED_419
-#define KSU_SEPOLICY_STRUCT_DEFINED_419
-struct selinux_policy {
-	struct sidtab *sidtab;
-	struct policydb policydb;
-	u32 latest_granting;
-};
-#endif
-/* sidtab_entry : forward only — hide avancé limité sur 4.19 */
-struct sidtab_entry;
-#endif
-'''
-        if '#include <linux/version.h>' in c:
-            c = c.replace(
-                '#include <linux/version.h>',
-                '#include <linux/version.h>\n' + inject,
-                1
-            )
-        elif '#include "util.h"' in c:
-            c = c.replace('#include "util.h"', '#include "util.h"\n' + inject, 1)
-        else:
-            c = inject + c
-
-        # hashtab ** → hashtab *  (retirer le & en trop sur .table)
-        # Patterns fréquents : hashtab_xxx(&db->p_types.table) alors que table est déjà un ptr
-        import re as _re
-        # hashtab_search(&xxx->table  → hashtab_search(xxx->table
-        c2 = _re.sub(
-            r'hashtab_(search|insert|map|destroy)\(\s*&(\w+)->table',
-            r'hashtab_\1(\2->table',
-            c
-        )
-        # hashtab_search(&xxx.table → hashtab_search(xxx.table  (si table est pointeur)
-        # plus prudent : seulement ->table avec &
-        if c2 != c:
-            c = c2
-            print("  ✅ selinux_hide.c : hashtab & retiré sur ->table")
-
-        write(p, c)
-        total += 1
-        print("  ✅ selinux_hide.c : policy/sidtab minimal + hashtab (4.19)")
-		
 print(f"  ✅ portage 4.19 : {total} fichier(s)")
 FIXEOF
 
-# --- Golden : security_context_to_sid_live → API selinux_state (4.19) ---
-HIDE="$KSU_DIR/feature/selinux_hide.c"
-if [ -f "$HIDE" ] && grep -q "security_context_to_sid_live" "$HIDE"; then
-  python3 - "$HIDE" <<'PY'
-import sys, re
-p = sys.argv[1]
-c = open(p, encoding="utf-8", errors="replace").read()
+# ==================== 4c. FIX 18 : sepolicy.c (orphelin 9e) ====================
+python3 - "$KSU_DIR" <<'FIX18' 2>&1 | tee -a "$AUDIT"
+import os, re, sys
+ksu = sys.argv[1]
+p = os.path.join(ksu, "selinux/sepolicy.c")
+c = open(p).read()
+IF = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n"
+if IF + "void ksu_destroy_sepolicy" not in c:
+    c, n = re.subn(r"#else\n/\* 4\.19 : pas de struct selinux_policy.*?\n#endif\n", "", c, flags=re.S)
+    stubs = {
+        "ksu_destroy_sepolicy": "void ksu_destroy_sepolicy(struct selinux_policy *pol) { (void)pol; }",
+        "ksu_dup_sepolicy": "struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)\n"
+                            "{ (void)old_pol; return ERR_PTR(-EOPNOTSUPP); }",
+    }
+    for name, stub in stubs.items():
+        m = re.search(r"^[A-Za-z_][\w \t\*]*\b%s\s*\([^)]*\)\s*\{" % name, c, re.M)
+        if not m:
+            sys.exit("❌ %s introuvable" % name)
+        i, depth = m.end(), 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(c[i], 0)
+            i += 1
+        c = c[:m.start()] + IF + c[m.start():i] + "\n#else\n" + stub + "\n#endif\n" + c[i:]
+    open(p, "w").write(c)
+    print("✅ sepolicy.c : gardes corrigées (%d bloc orphelin retiré)" % n)
 
-# Retirer anciennes définitions forcées en fin de fichier
-c = re.sub(
-    r"\n/\* KSU_SID_LIVE_DEFINED_419[\s\S]*?\Z",
-    "\n",
-    c,
-)
-
-# Corps upstream long → seulement >= 5.10
-pat = re.compile(
-    r"(static int security_context_to_sid_live\s*\(\s*const char \*scontext,\s*u32 scontext_len,\s*u32 \*sid\s*\)\s*\{)",
-    re.M,
-)
-m = pat.search(c)
-if m and "KSU_SID_LIVE_BODY_GUARDED" not in c:
-    i = m.end() - 1
-    depth = 0
-    end = -1
-    while i < len(c):
-        if c[i] == "{":
-            depth += 1
-        elif c[i] == "}":
-            depth -= 1
-            if depth == 0:
-                end = i
-                break
-        i += 1
-    if end > 0:
-        body = c[m.start():end + 1]
-        if "&selinux_state" not in body[:300]:
-            guarded = (
-                "/* KSU_SID_LIVE_BODY_GUARDED */\n"
-                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n"
-                + body
-                + "\n#endif /* >= 5.10 security_context_to_sid_live */\n"
-            )
-            c = c[:m.start()] + guarded + c[end + 1:]
-
-if "KSU_SID_LIVE_DEFINED_419" not in c:
-    c = c.rstrip() + """
-
-/* KSU_SID_LIVE_DEFINED_419 — 4.19 : security_context_to_sid(state, ...) */
-#include <linux/version.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-#ifndef KSU_SID_LIVE_DEFINED_419
-#define KSU_SID_LIVE_DEFINED_419
-static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
-{
-	return security_context_to_sid(&selinux_state, scontext, scontext_len, sid, GFP_KERNEL);
-}
-#endif
-#endif
-"""
-
-open(p, "w", encoding="utf-8").write(c)
-print("  ✅ selinux_hide.c : live → security_context_to_sid(&selinux_state, ...)")
-PY
-fi
+FIX18
+[ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
 
 # ==================== 4c. FIX 19 : selinux_hide.c désactivé proprement (4.19) ====================
 python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
