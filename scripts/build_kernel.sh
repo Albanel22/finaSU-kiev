@@ -1504,7 +1504,7 @@ fn = re.compile(r"^(?!static|extern|typedef)([A-Za-z_][\w \t\*]*?[ \t\*\n])(\w+)
 names = []
 for m in fn.finditer(c):
     ret, name, args = m[1], m[2], m[3]
-    if name in seen: continue
+    if name in seen or "_LINKAGE" in ret: continue
     seen.add(name); names.append(name)
     void = "void" in ret.split() and "*" not in ret
     out.append("%s%s%s\n{\n%s}" % (ret, name, args, "" if void else "\treturn 0;\n"))
