@@ -5,7 +5,7 @@ GITHUB_WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
 export GITHUB_WORKSPACE
 
 FINASU_URL="${FINASU_URL:-https://github.com/LyraVoid/FinaSU.git}"
-FINASU_REF="${FINASU_REF:-latest}"
+FINASU_REF="${FINASU_REF:-1da3052fbf4020d8887cd405555512fb7f7e42b6}"
 KERNEL_PIN="${KERNEL_PIN:-9426323c2acd0865fd565a6dd8a9f39f831cbec3}"
 FINASU_EXPECTED_SIZE="${FINASU_EXPECTED_SIZE:-}"
 FINASU_EXPECTED_HASH="${FINASU_EXPECTED_HASH:-}"
@@ -171,19 +171,41 @@ else:
     print("  ℹ️ fs/Makefile : détection déjà présente ou ligne absente")
 MKEOF
 
-# ==================== 1b. STUBS path_mount/path_umount ====================
-if ! grep -q "finasu_stub_path_mount_419" fs/namespace.c; then
+# ==================== 1b. BACKPORT path_umount ====================
 cat >> fs/namespace.c <<'NS419'
 
-/* === finasu_stub_path_mount_419 : API 5.9 absente de 4.19 === */
-#include <linux/version.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
-int path_umount(struct path *path, int flags) { return 0; }
-int path_mount(const char *dev_name, struct path *path, unsigned long flags, void *data) { return 0; }
-#endif
+/* finasu_path_umount_419 */
+int path_umount(struct path *path, int flags)
+{
+	struct mount *mnt = real_mount(path->mnt);
+	int ret = -EINVAL;
+
+	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+		goto out;
+	ret = -EPERM;
+	if (!may_mount())
+		goto out;
+	ret = -EINVAL;
+	if (path->dentry != path->mnt->mnt_root || !check_mnt(mnt) ||
+	    (mnt->mnt.mnt_flags & MNT_LOCKED))
+		goto out;
+	ret = -EPERM;
+	if ((flags & MNT_FORCE) && !capable(CAP_SYS_ADMIN))
+		goto out;
+	ret = do_umount(mnt, flags);
+out:
+	dput(path->dentry);
+	mntput_no_expire(mnt);
+	return ret;
+}
+
+/* non porté : échec explicite au lieu d'un faux succès */
+int path_mount(const char *dev_name, struct path *path, unsigned long flags, void *data)
+{
+	return -ENOSYS;
+}
 NS419
-fi
-echo "✅ Stubs path_mount/path_umount" | tee -a "$AUDIT"
+echo "✅ path_umount backporté" | tee -a "$AUDIT"
 
 # ==================== 2. INTÉGRATION FinaSU (AVANT les hooks !) ====================
 echo "=== Intégration FinaSU ==="
@@ -1572,6 +1594,10 @@ set -e
 # ==================== 6. MOTOROLA ====================
 sed -i 's/if (!check_version(/if (0 \&\& !check_version(/g' kernel/module.c
 printf "\n#include <linux/notifier.h>\n#include <linux/module.h>\nstatic BLOCKING_NOTIFIER_HEAD(motorola_panel_notifier_list);\nint panel_register_notifier(struct notifier_block *nb){return blocking_notifier_chain_register(&motorola_panel_notifier_list,nb);}\nEXPORT_SYMBOL(panel_register_notifier);\nint panel_unregister_notifier(struct notifier_block *nb){return blocking_notifier_chain_unregister(&motorola_panel_notifier_list,nb);}\nEXPORT_SYMBOL(panel_unregister_notifier);\nvoid touch_set_state(int s){return;}\nEXPORT_SYMBOL(touch_set_state);\n" >> techpack/display/msm/msm_drv.c
+
+git -C FinaSU diff > "$GITHUB_WORKSPACE/output/finasu-419.patch"
+git add -A -- . ':!FinaSU' ':!drivers/kernelsu' ':!out'
+git diff --cached > "$GITHUB_WORKSPACE/output/kernel-419.patch"
 
 # ==================== 7. COMPILATION ====================
 set +eo pipefail
