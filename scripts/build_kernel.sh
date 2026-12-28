@@ -1475,66 +1475,74 @@ print("  ✅ selinux_hide.c : live → security_context_to_sid(&selinux_state, .
 PY
 fi
 
-# ==================== 4c. FIX 18 : sepolicy.c + selinux_hide.c (4.19) ====================
-# À coller juste AVANT "# ==================== 5. CONFIG"
-python3 - "$KSU_DIR" <<'FIX18' 2>&1 | tee -a "$AUDIT"
-import os, re, sys
+# ==================== 4c. FIX 19 : selinux_hide.c désactivé proprement (4.19) ====================
+python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
+import os, sys
 ksu = sys.argv[1]
-
-# --- sepolicy.c : retirer le #else orphelin du 9e, puis garder chaque fonction séparément
-p = os.path.join(ksu, "selinux/sepolicy.c")
-c = open(p).read()
-IF = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n"
-if IF + "void ksu_destroy_sepolicy" not in c:
-    c, n = re.subn(r"#else\n/\* 4\.19 : pas de struct selinux_policy.*?\n#endif\n", "", c, flags=re.S)
-    stubs = {
-        "ksu_destroy_sepolicy": "void ksu_destroy_sepolicy(struct selinux_policy *pol) { (void)pol; }",
-        "ksu_dup_sepolicy": "struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)\n"
-                            "{ (void)old_pol; return ERR_PTR(-EOPNOTSUPP); }",
-    }
-    for name, stub in stubs.items():
-        m = re.search(r"^[A-Za-z_][\w \t\*]*\b%s\s*\([^)]*\)\s*\{" % name, c, re.M)
-        if not m:
-            sys.exit("❌ %s introuvable" % name)
-        i, depth = m.end(), 1
-        while depth:
-            depth += {"{": 1, "}": -1}.get(c[i], 0)
-            i += 1
-        c = c[:m.start()] + IF + c[m.start():i] + "\n#else\n" + stub + "\n#endif\n" + c[i:]
-    open(p, "w").write(c)
-    print("✅ sepolicy.c : gardes corrigées (%d bloc orphelin retiré)" % n)
-
-# --- selinux_hide.c : remplacé par des stubs (mêmes symboles exportés)
 p = os.path.join(ksu, "feature/selinux_hide.c")
 c = open(p).read()
-incs, depth = [], 0
-for l in c.splitlines():
-    s = l.replace(" ", "")
-    if s.startswith("#if"): depth += 1
-    elif s.startswith("#endif"): depth -= 1
-    elif s.startswith("#include") and depth == 0 and l not in incs: incs.append(l)
 
-out = ["/* KSU_SELINUX_HIDE_STUB_419 */", "#include <linux/types.h>"] + incs + ["", "struct selinux_policy;"]
-seen = set()
-var = re.compile(r"^(?!static|extern|typedef|return)((?:struct \w+|bool|int|u32|atomic_t)[ \t\*]+)(\w+)(?:\s*=[^;{]+)?;", re.M)
-for m in var.finditer(c):
-    if m[2] not in seen:
-        seen.add(m[2]); out.append(m[1] + m[2] + ";")
-if "backup_sepolicy" not in seen:
-    out.append("struct selinux_policy *backup_sepolicy;")
-fn = re.compile(r"^(?!static|extern|typedef)([A-Za-z_][\w \t\*]*?[ \t\*\n])(\w+)\s*(\([^;{}]*?\))\s*\{", re.M)
-names = []
-for m in fn.finditer(c):
-    ret, name, args = m[1], m[2], m[3]
-    if name in seen or "_LINKAGE" in ret: continue
-    seen.add(name); names.append(name)
-    void = "void" in ret.split() and "*" not in ret
-    out.append("%s%s%s\n{\n%s}" % (ret, name, args, "" if void else "\treturn 0;\n"))
-open(p, "w").write("\n".join(out) + "\n")
-print("✅ selinux_hide.c stubé :", ", ".join(names))
-FIX18
+ANCHOR = "#if !defined(CONFIG_KSU_SUSFS) || defined(KSU_SUSFS_HAS_NATIVE_SELINUX_HOOKS)"
+MARK = "KSU_SELINUX_HIDE_419_GATE"
+
+if MARK not in c:
+    idx = c.find(ANCHOR)
+    if idx < 0:
+        sys.exit("❌ ancre introuvable dans selinux_hide.c (version FinaSU différente ?)")
+    head, rest = c[:idx], c[idx:]
+
+    stub_419 = '''/* KSU_SELINUX_HIDE_419_GATE : pas de struct selinux_policy / sidtab_entry
+ * sur 4.19 -> pas de backup de politique possible. Fonctionnalité
+ * désactivée proprement, comme le fait FinaSU lui-même sur 4.14. */
+bool ksu_selinux_hide_enabled __read_mostly = false;
+bool ksu_selinux_hide_running __read_mostly = false;
+
+ssize_t my_write_context(struct file *file, char *buf, size_t size)
+{
+\t(void)file; (void)buf; (void)size;
+\treturn -EOPNOTSUPP;
+}
+
+ssize_t my_write_access(struct file *file, char *buf, size_t size)
+{
+\t(void)file; (void)buf; (void)size;
+\treturn -EOPNOTSUPP;
+}
+
+void __init ksu_selinux_hide_init(void)
+{
+\tpr_info("selinux_hide: unavailable on this kernel (pre-5.10 SELinux state)\\n");
+}
+
+void __exit ksu_selinux_hide_exit(void)
+{
+}
+
+void ksu_selinux_hide_drop_backup_if_unused(void)
+{
+}
+
+void ksu_selinux_hide_handle_second_stage(void)
+{
+}
+
+void ksu_selinux_hide_handle_post_fs_data(void)
+{
+}
+'''
+    new_c = (head
+             + "#include <linux/version.h>\n"
+             + "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n"
+             + rest
+             + "\n#else\n"
+             + stub_419
+             + "#endif\n")
+    open(p, "w").write(new_c)
+    print("✅ selinux_hide.c : désactivé proprement sous 5.10 (fonctionnalité non enregistrée)")
+else:
+    print("ℹ️ selinux_hide.c : déjà corrigé")
+FIX19
 [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
-
 
 # ==================== 5. CONFIG ====================
 export ARCH=arm64 SUBARCH=arm64
