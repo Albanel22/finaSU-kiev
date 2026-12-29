@@ -1359,31 +1359,160 @@ if MARK not in c:
         sys.exit("❌ ancre introuvable dans selinux_hide.c (version FinaSU différente ?)")
     head, rest = c[:idx], c[idx:]
 
-    stub_419 = '''/* KSU_SELINUX_HIDE_419_GATE : pas de struct selinux_policy / sidtab_entry
- * sur 4.19 -> pas de backup de politique possible. Fonctionnalité
- * désactivée proprement, comme le fait FinaSU lui-même sur 4.14. */
+/* === Stage 1 : capture + reconstruction du backup de politique (4.19) ===
+ * On intercepte le tout premier chargement de /sys/fs/selinux/load (la
+ * politique d'origine, avant injection KernelSU), puis on la recharge
+ * dans un policydb/sidtab séparés avec les mêmes fonctions que le noyau.
+ * Ce stage ne fait que vérifier que ça marche (dmesg) ; le masquage réel
+ * (my_write_context / my_write_access / my_setprocattr) reste désactivé. */
+#include <linux/workqueue.h>
+#include <linux/mutex.h>
+#include "ss/policydb.h"
+
+/* Copie locale : l'anchor qui déclenche ce bloc se trouve AVANT cette
+ * énumération dans le fichier d'origine, donc elle n'est pas visible ici. */
+enum ksu419_sel_inos {
+	KSU419_SEL_ROOT_INO = 2,
+	KSU419_SEL_LOAD,
+};
+typedef ssize_t (*ksu419_write_fn)(struct file *, char *, size_t);
+
 bool ksu_selinux_hide_enabled __read_mostly = false;
 bool ksu_selinux_hide_running __read_mostly = false;
 
+static void *ksu419_orig_data;
+static size_t ksu419_orig_len;
+static bool ksu419_orig_captured;
+static DEFINE_MUTEX(ksu419_capture_mutex);
+
+static struct policydb ksu419_backup_db;
+static struct sidtab ksu419_backup_sidtab;
+static bool ksu419_backup_ready;
+static DEFINE_MUTEX(ksu419_backup_mutex);
+
+static ksu419_write_fn *ksu419_load_slot;
+static ksu419_write_fn ksu419_orig_load;
+
+static ssize_t ksu419_write_load(struct file *file, char *buf, size_t size)
+{
+	mutex_lock(&ksu419_capture_mutex);
+	if (!ksu419_orig_captured && size > 0) {
+		void *copy = kmemdup(buf, size, GFP_KERNEL);
+
+		if (copy) {
+			ksu419_orig_data = copy;
+			ksu419_orig_len = size;
+			ksu419_orig_captured = true;
+			pr_info("selinux_hide: captured original policy load (%zu bytes)\n", size);
+		} else {
+			pr_err("selinux_hide: kmemdup failed capturing original policy\n");
+		}
+	}
+	mutex_unlock(&ksu419_capture_mutex);
+
+	return ksu419_orig_load(file, buf, size);
+}
+
+static int ksu419_hook_load(void)
+{
+	ksu419_write_fn *table = find_kernel_symbol_exact("write_op");
+	ksu419_write_fn hook = ksu419_write_load;
+	int ret;
+
+	if (!table) {
+		pr_err("selinux_hide: write_op not found, cannot hook SEL_LOAD\n");
+		return -ENOENT;
+	}
+	ksu419_load_slot = &table[KSU419_SEL_LOAD];
+	ksu419_orig_load = *ksu419_load_slot;
+	ret = ksu_patch_text(ksu419_load_slot, &hook, sizeof(hook), KSU_PATCH_TEXT_FLUSH_DCACHE);
+	if (ret) {
+		pr_err("selinux_hide: patch_text SEL_LOAD err: %d\n", ret);
+		return ret;
+	}
+	pr_info("selinux_hide: SEL_LOAD hook installed\n");
+	return 0;
+}
+
+static int ksu419_build_backup(void)
+{
+	struct policy_file pf;
+	int rc;
+
+	mutex_lock(&ksu419_backup_mutex);
+	if (ksu419_backup_ready) {
+		rc = 0;
+		goto out;
+	}
+	if (!ksu419_orig_captured) {
+		rc = -EAGAIN;
+		goto out;
+	}
+
+	pf.data = ksu419_orig_data;
+	pf.len = ksu419_orig_len;
+
+	memset(&ksu419_backup_db, 0, sizeof(ksu419_backup_db));
+	rc = policydb_read(&ksu419_backup_db, &pf);
+	if (rc) {
+		pr_err("selinux_hide: backup policydb_read failed: %d\n", rc);
+		goto out;
+	}
+
+	rc = policydb_load_isids(&ksu419_backup_db, &ksu419_backup_sidtab);
+	if (rc) {
+		pr_err("selinux_hide: backup policydb_load_isids failed: %d\n", rc);
+		policydb_destroy(&ksu419_backup_db);
+		goto out;
+	}
+
+	ksu419_backup_ready = true;
+	pr_info("selinux_hide: backup policy built (policyvers=%u)\n",
+		ksu419_backup_db.policyvers);
+	rc = 0;
+out:
+	mutex_unlock(&ksu419_backup_mutex);
+	return rc;
+}
+
+static struct delayed_work ksu419_probe_work;
+static void ksu419_probe_fn(struct work_struct *w)
+{
+	int rc = ksu419_build_backup();
+
+	if (rc == -EAGAIN) {
+		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
+		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
+	} else if (rc) {
+		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n", rc);
+	} else {
+		pr_info("selinux_hide: stage 1 OK - masking not yet wired (stage 2)\n");
+	}
+}
+
 ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
-\t(void)file; (void)buf; (void)size;
-\treturn -EOPNOTSUPP;
+	(void)file; (void)buf; (void)size;
+	return -EOPNOTSUPP;
 }
 
 ssize_t my_write_access(struct file *file, char *buf, size_t size)
 {
-\t(void)file; (void)buf; (void)size;
-\treturn -EOPNOTSUPP;
+	(void)file; (void)buf; (void)size;
+	return -EOPNOTSUPP;
 }
 
 void __init ksu_selinux_hide_init(void)
 {
-\tpr_info("selinux_hide: unavailable on this kernel (pre-5.10 SELinux state)\\n");
+	pr_info("selinux_hide: 4.19 stage 1 (validation du backup de politique)\n");
+	ksu419_hook_load();
+	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
+	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
 }
 
 void __exit ksu_selinux_hide_exit(void)
 {
+	cancel_delayed_work_sync(&ksu419_probe_work);
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
