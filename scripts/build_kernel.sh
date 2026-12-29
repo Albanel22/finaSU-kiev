@@ -1346,19 +1346,15 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1 (4.19) : intercepte sel_load_ops.write (= /sys/fs/selinux/load),
- * capture le premier blob de politique, reconstruit un policydb/sidtab
- * de backup. Masquage CONTEXT/ACCESS desactive (stage 2). */
+ * Stage 1 (4.19) : kprobe sur security_load_policy
+ * Evite patch rodata (phys_from_virt -ENOENT) et CFI sur sel_load_ops.write.
+ * Capture le premier blob, reconstruit policydb/sidtab backup.
+ * Masquage CONTEXT/ACCESS desactive (stage 2). */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
+#include <linux/kprobes.h>
 #include <linux/vmalloc.h>
-#include <linux/uaccess.h>
-#include <linux/fs.h>
 #include "ss/policydb.h"
-
-/* Prototype reel de sel_write_load (pas write_op transaction) */
-typedef ssize_t (*ksu419_load_write_fn)(struct file *, const char __user *,
-					size_t, loff_t *);
 
 bool ksu_selinux_hide_enabled __read_mostly = false;
 bool ksu_selinux_hide_running __read_mostly = false;
@@ -1373,90 +1369,56 @@ static struct sidtab ksu419_backup_sidtab;
 static bool ksu419_backup_ready;
 static DEFINE_MUTEX(ksu419_backup_mutex);
 
-static ksu419_load_write_fn *ksu419_load_write_slot;
-static ksu419_load_write_fn ksu419_orig_load_write;
-static bool ksu419_load_hook_installed;
-
-static int ksu419_capture_blob(const char __user *buf, size_t count)
+/* security_load_policy(struct selinux_state *, void *data, size_t len)
+ * aarch64 ABI : x0=state, x1=data, x2=len */
+static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	void *copy;
+	void *data;
+	size_t len;
+
+	data = (void *)regs->regs[1];
+	len  = (size_t)regs->regs[2];
+
+	if (!data || !len)
+		return 0;
 
 	mutex_lock(&ksu419_capture_mutex);
-	if (ksu419_orig_captured || !count) {
-		mutex_unlock(&ksu419_capture_mutex);
-		return 0;
-	}
+	if (!ksu419_orig_captured) {
+		void *copy = vmalloc(len);
 
-	copy = vmalloc(count);
-	if (!copy) {
-		pr_err("selinux_hide: vmalloc capture failed\n");
-		mutex_unlock(&ksu419_capture_mutex);
-		return -ENOMEM;
+		if (copy) {
+			memcpy(copy, data, len);
+			if (ksu419_orig_data)
+				vfree(ksu419_orig_data);
+			ksu419_orig_data = copy;
+			ksu419_orig_len = len;
+			ksu419_orig_captured = true;
+			pr_info("selinux_hide: captured original policy load (%zu bytes)\n",
+				len);
+		} else {
+			pr_err("selinux_hide: vmalloc capture failed\n");
+		}
 	}
-	if (copy_from_user(copy, buf, count)) {
-		vfree(copy);
-		pr_err("selinux_hide: copy_from_user capture failed\n");
-		mutex_unlock(&ksu419_capture_mutex);
-		return -EFAULT;
-	}
-
-	if (ksu419_orig_data)
-		vfree(ksu419_orig_data);
-	ksu419_orig_data = copy;
-	ksu419_orig_len = count;
-	ksu419_orig_captured = true;
-	pr_info("selinux_hide: captured original policy load (%zu bytes)\n",
-		count);
 	mutex_unlock(&ksu419_capture_mutex);
 	return 0;
 }
 
-static ssize_t my_sel_write_load(struct file *file, const char __user *buf,
-				 size_t count, loff_t *ppos)
-{
-	/* Capture AVANT le traitement original (politique d'origine) */
-	if (!READ_ONCE(ksu419_orig_captured) && count > 0 && ppos && !*ppos)
-		ksu419_capture_blob(buf, count);
-
-	if (!ksu419_orig_load_write)
-		return -ENOENT;
-	return ksu419_orig_load_write(file, buf, count, ppos);
-}
+static struct kprobe ksu419_load_kp = {
+	.symbol_name = "security_load_policy",
+	.pre_handler = ksu419_load_pre,
+};
 
 static int ksu419_hook_load(void)
 {
-	struct file_operations *ops;
-	ksu419_load_write_fn my_fn = my_sel_write_load;
 	int ret;
 
-	ops = find_kernel_symbol_exact("sel_load_ops");
-	if (!ops) {
-		pr_err("selinux_hide: sel_load_ops not found\n");
-		return -ENOENT;
-	}
-
-	ksu419_load_write_slot = (ksu419_load_write_fn *)&ops->write;
-	pr_info("selinux_hide: sel_load_ops.write=%pS slot=%px\n",
-		(void *)*ksu419_load_write_slot, ksu419_load_write_slot);
-
-	if (!ksu419_orig_load_write)
-		ksu419_orig_load_write = *ksu419_load_write_slot;
-
-	if (*ksu419_load_write_slot == my_fn) {
-		ksu419_load_hook_installed = true;
-		return 0;
-	}
-
-	ret = ksu_patch_text(ksu419_load_write_slot, &my_fn, sizeof(my_fn),
-			     KSU_PATCH_TEXT_FLUSH_DCACHE);
+	ret = register_kprobe(&ksu419_load_kp);
 	if (ret) {
-		pr_err("selinux_hide: patch_text sel_load_ops.write err: %d\n",
+		pr_err("selinux_hide: register_kprobe(security_load_policy) err: %d\n",
 		       ret);
 		return ret;
 	}
-
-	ksu419_load_hook_installed = true;
-	pr_info("selinux_hide: SEL_LOAD hook installed (sel_load_ops.write)\n");
+	pr_info("selinux_hide: kprobe on security_load_policy installed\n");
 	return 0;
 }
 
@@ -1539,7 +1501,7 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1 (sel_load_ops.write)\n");
+	pr_info("selinux_hide: 4.19 stage 1 (kprobe security_load_policy)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
@@ -1548,6 +1510,7 @@ void __init ksu_selinux_hide_init(void)
 void __exit ksu_selinux_hide_exit(void)
 {
 	cancel_delayed_work_sync(&ksu419_probe_work);
+	unregister_kprobe(&ksu419_load_kp);
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
