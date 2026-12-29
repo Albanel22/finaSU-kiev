@@ -1343,34 +1343,19 @@ if IF + "void ksu_destroy_sepolicy" not in c:
 FIX18
 [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
 
-# ==================== 4c. FIX 19 : selinux_hide.c désactivé proprement (4.19) ====================
-python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
-import os, sys
-ksu = sys.argv[1]
-p = os.path.join(ksu, "feature/selinux_hide.c")
-c = open(p).read()
-
-ANCHOR = "#if !defined(CONFIG_KSU_SUSFS) || defined(KSU_SUSFS_HAS_NATIVE_SELINUX_HOOKS)"
-MARK = "KSU_SELINUX_HIDE_419_GATE"
-
-if MARK not in c:
-    idx = c.find(ANCHOR)
-    if idx < 0:
-        sys.exit("❌ ancre introuvable dans selinux_hide.c (version FinaSU différente ?)")
-    head, rest = c[:idx], c[idx:]
-
-/* === Stage 1 : capture + reconstruction du backup de politique (4.19) ===
- * On intercepte le tout premier chargement de /sys/fs/selinux/load (la
- * politique d'origine, avant injection KernelSU), puis on la recharge
- * dans un policydb/sidtab séparés avec les mêmes fonctions que le noyau.
- * Ce stage ne fait que vérifier que ça marche (dmesg) ; le masquage réel
- * (my_write_context / my_write_access / my_setprocattr) reste désactivé. */
+# ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
+cat > /tmp/ksu419_stub.c <<'STUBEOF'
+/* KSU_SELINUX_HIDE_419_GATE
+ * Stage 1 : on intercepte le tout premier chargement de
+ * /sys/fs/selinux/load (la politique d'origine, avant injection
+ * KernelSU), puis on la recharge dans un policydb/sidtab separes avec
+ * les memes fonctions que le noyau. Ce stage ne fait que verifier que
+ * ca marche (dmesg) ; le masquage reel (my_write_context /
+ * my_write_access / my_setprocattr) reste desactive. */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include "ss/policydb.h"
 
-/* Copie locale : l'anchor qui déclenche ce bloc se trouve AVANT cette
- * énumération dans le fichier d'origine, donc elle n'est pas visible ici. */
 enum ksu419_sel_inos {
 	KSU419_SEL_ROOT_INO = 2,
 	KSU419_SEL_LOAD,
@@ -1526,7 +1511,23 @@ void ksu_selinux_hide_handle_second_stage(void)
 void ksu_selinux_hide_handle_post_fs_data(void)
 {
 }
-'''
+STUBEOF
+
+python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
+import os, sys
+ksu = sys.argv[1]
+p = os.path.join(ksu, "feature/selinux_hide.c")
+c = open(p).read()
+
+ANCHOR = "#if !defined(CONFIG_KSU_SUSFS) || defined(KSU_SUSFS_HAS_NATIVE_SELINUX_HOOKS)"
+MARK = "KSU_SELINUX_HIDE_419_GATE"
+
+if MARK not in c:
+    idx = c.find(ANCHOR)
+    if idx < 0:
+        sys.exit("❌ ancre introuvable dans selinux_hide.c (version FinaSU différente ?)")
+    head, rest = c[:idx], c[idx:]
+    stub_419 = open("/tmp/ksu419_stub.c").read()
     new_c = (head
              + "#include <linux/version.h>\n"
              + "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n"
@@ -1535,7 +1536,7 @@ void ksu_selinux_hide_handle_post_fs_data(void)
              + stub_419
              + "#endif\n")
     open(p, "w").write(new_c)
-    print("✅ selinux_hide.c : désactivé proprement sous 5.10 (fonctionnalité non enregistrée)")
+    print("✅ selinux_hide.c : stage 1 (capture + reconstruction backup policy) installé")
 else:
     print("ℹ️ selinux_hide.c : déjà corrigé")
 FIX19
