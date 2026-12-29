@@ -1546,12 +1546,8 @@ static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name
 	pr_info("selinux_hide: %s at %pS (%px)\n", name, addr, addr);
 
 	/* Lire la 1re instruction (4 octets AArch64) */
-	/* 4.19 : probe_kernel_read (copy_from_kernel_nofault est plus recent) */
-	ret = probe_kernel_read(&first, addr, sizeof(first));
-	if (ret) {
-		pr_err("selinux_hide: read %s failed: %d\n", name, ret);
-		return ret;
-	}
+	/* Lecture directe : addr est du .text noyau (pas besoin de probe_*) */
+	first = *(volatile u32 *)addr;
 
 	/* Trampoline executable : [insn0] [B orig+4] */
 	tramp = module_alloc(16);
