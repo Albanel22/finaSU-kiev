@@ -1346,26 +1346,19 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1+2 (4.19)
- * 1) kprobe security_load_policy -> capture + backup policydb/sidtab
- * 2) masquer CONTEXT/ACCESS pour uid>=10000 via write_op si patchable,
- *    sinon kprobe sel_write_context / sel_write_access (best-effort)
+ * Stage 1+2b (4.19)
+ * 1) kprobe security_load_policy -> capture + backup
+ * 2b) trampoline AArch64 sur .text de sel_write_context / sel_write_access
+ *     (write_op rodata reste non patchable : err -2)
  */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/kprobes.h>
 #include <linux/vmalloc.h>
 #include <linux/cred.h>
+#include <linux/moduleloader.h>
 #include <linux/uaccess.h>
 #include "ss/policydb.h"
-
-enum ksu419_sel_inos {
-	KSU419_SEL_ROOT_INO = 2,
-	KSU419_SEL_LOAD,
-	KSU419_SEL_ENFORCE,
-	KSU419_SEL_CONTEXT,
-	KSU419_SEL_ACCESS,
-};
 
 typedef ssize_t (*ksu419_txn_write_fn)(struct file *, char *, size_t);
 
@@ -1382,7 +1375,7 @@ static struct sidtab ksu419_backup_sidtab;
 static bool ksu419_backup_ready;
 static DEFINE_MUTEX(ksu419_backup_mutex);
 
-/* ---- stage 1 : capture policy blob ---- */
+/* ---- stage 1 : capture ---- */
 
 static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 {
@@ -1476,13 +1469,7 @@ out:
 	return rc;
 }
 
-/* ---- stage 2 : CONTEXT / ACCESS via write_op ---- */
-
-static ksu419_txn_write_fn *ksu419_write_op;
-static ksu419_txn_write_fn ksu419_orig_context_write;
-static ksu419_txn_write_fn ksu419_orig_access_write;
-static bool ksu419_context_hooked;
-static bool ksu419_access_hooked;
+/* ---- stage 2b : AArch64 text trampoline ---- */
 
 static bool ksu419_should_mask(void)
 {
@@ -1491,17 +1478,29 @@ static bool ksu419_should_mask(void)
 	       current_uid().val >= 10000;
 }
 
-/*
- * Stage 2 minimal : pour uid app, on ne laisse pas le chemin stock
- * exposer la policy live enrichie. On redirige vers le handler d'origine
- * UNIQUEMENT si le hide n'est pas actif ; sinon on renvoie -EOPNOTSUPP
- * tant que le masquage riche (sidtab backup string) n'est pas cable.
- * Une fois write_op hooke, on pourra enrichir my_write_* sans changer
- * le mecanisme d'accroche.
- *
- * Objectif immediat : prouver que CONTEXT/ACCESS sont bien interceptees
- * (dmesg) et que les apps ne passent plus par le stock quand hide=on.
- */
+/* Encode B (unconditional branch), range +/-128MB */
+static int ksu419_encode_b(void *from, void *to, u32 *insn)
+{
+	s64 off = ((u8 *)to - (u8 *)from) / 4;
+
+	if (off < -(1 << 25) || off >= (1 << 25))
+		return -ERANGE;
+	*insn = 0x14000000u | ((u32)off & 0x03ffffffu);
+	return 0;
+}
+
+struct ksu419_text_hook {
+	void *target;		/* original function entry */
+	void *trampoline;	/* executable stub -> original+4 */
+	u32 saved_insn;
+	bool installed;
+};
+
+static struct ksu419_text_hook ksu419_ctx_hook;
+static struct ksu419_text_hook ksu419_acc_hook;
+static ksu419_txn_write_fn ksu419_orig_context_write;
+static ksu419_txn_write_fn ksu419_orig_access_write;
+
 ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
 	if (!ksu419_should_mask()) {
@@ -1512,10 +1511,7 @@ ssize_t my_write_context(struct file *file, char *buf, size_t size)
 
 	pr_info_once("selinux_hide: CONTEXT masked (uid=%u size=%zu)\n",
 		     current_uid().val, size);
-	/*
-	 * TODO stage 2b : valider/canoniser via backup_db/sidtab.
-	 * Pour l'instant : echec soft pour ne pas fuiter la policy live.
-	 */
+	/* stage 2c : canoniser via backup_db ; pour l'instant pas de fuite live */
 	return -EOPNOTSUPP;
 }
 
@@ -1532,135 +1528,106 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 	return -EOPNOTSUPP;
 }
 
-static int ksu419_hook_txn_slot(int ino, ksu419_txn_write_fn *orig_out,
-				ksu419_txn_write_fn new_fn, const char *name)
+static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name,
+				    void *replacement, ksu419_txn_write_fn *orig_fn)
 {
-	ksu419_txn_write_fn *slot;
-	ksu419_txn_write_fn hook = new_fn;
+	void *addr;
+	u32 *tramp;
+	u32 br_to_repl, br_to_cont;
+	u32 first;
 	int ret;
 
-	if (!ksu419_write_op)
-		return -ENOENT;
-
-	slot = &ksu419_write_op[ino];
-	if (!*slot) {
-		pr_err("selinux_hide: write_op[%s] NULL\n", name);
+	addr = find_kernel_symbol_exact(name);
+	if (!addr) {
+		pr_err("selinux_hide: symbol %s not found\n", name);
 		return -ENOENT;
 	}
 
-	if (!*orig_out)
-		*orig_out = *slot;
+	pr_info("selinux_hide: %s at %pS (%px)\n", name, addr, addr);
 
-	pr_info("selinux_hide: write_op[%s]=%pS slot=%px\n", name,
-		(void *)*slot, slot);
-
-	if (*slot == new_fn)
-		return 0;
-
-	ret = ksu_patch_text(slot, &hook, sizeof(hook),
-			     KSU_PATCH_TEXT_FLUSH_DCACHE);
+	/* Lire la 1re instruction (4 octets AArch64) */
+	/* 4.19 : probe_kernel_read (copy_from_kernel_nofault est plus recent) */
+	ret = probe_kernel_read(&first, addr, sizeof(first));
 	if (ret) {
-		pr_err("selinux_hide: patch_text write_op[%s] err: %d\n", name,
-		       ret);
+		pr_err("selinux_hide: read %s failed: %d\n", name, ret);
 		return ret;
 	}
-	pr_info("selinux_hide: write_op[%s] hooked\n", name);
-	return 0;
-}
 
-static int ksu419_hook_write_op(void)
-{
-	int ret_c, ret_a;
+	/* Trampoline executable : [insn0] [B orig+4] */
+	tramp = module_alloc(16);
+	if (!tramp) {
+		pr_err("selinux_hide: module_alloc trampoline failed for %s\n",
+		       name);
+		return -ENOMEM;
+	}
+	tramp[0] = first;
+	ret = ksu419_encode_b(&tramp[1], (u8 *)addr + 4, &br_to_cont);
+	if (ret) {
+		pr_err("selinux_hide: encode_b trampoline %s: %d\n", name, ret);
+		vfree(tramp);
+		return ret;
+	}
+	tramp[1] = br_to_cont;
 
-	ksu419_write_op = find_kernel_symbol_exact("write_op");
-	if (!ksu419_write_op) {
-		pr_err("selinux_hide: write_op not found\n");
-		return -ENOENT;
+	ret = ksu419_encode_b(addr, replacement, &br_to_repl);
+	if (ret) {
+		pr_err("selinux_hide: encode_b to replacement %s: %d (range?)\n",
+		       name, ret);
+		vfree(tramp);
+		return ret;
 	}
 
-	ret_c = ksu419_hook_txn_slot(KSU419_SEL_CONTEXT, &ksu419_orig_context_write,
-				     my_write_context, "CONTEXT");
-	ret_a = ksu419_hook_txn_slot(KSU419_SEL_ACCESS, &ksu419_orig_access_write,
-				     my_write_access, "ACCESS");
+	ret = ksu_patch_text(addr, &br_to_repl, sizeof(br_to_repl),
+			     KSU_PATCH_TEXT_FLUSH_DCACHE | KSU_PATCH_TEXT_FLUSH_ICACHE);
+	if (ret) {
+		pr_err("selinux_hide: patch_text %s (.text) err: %d\n", name, ret);
+		vfree(tramp);
+		return ret;
+	}
 
-	ksu419_context_hooked = !ret_c;
-	ksu419_access_hooked = !ret_a;
+	h->target = addr;
+	h->trampoline = tramp;
+	h->saved_insn = first;
+	h->installed = true;
+	*orig_fn = (ksu419_txn_write_fn)tramp;
 
-	if (ret_c && ret_a)
-		return ret_c;
+	pr_info("selinux_hide: text hook %s OK (tramp=%px)\n", name, tramp);
 	return 0;
 }
 
-/* Fallback observation : kprobe si patch write_op impossible */
-static int ksu419_ctx_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	if (ksu419_should_mask())
-		pr_info_once("selinux_hide: sel_write_context hit (uid=%u) [kprobe fallback]\n",
-			     current_uid().val);
-	return 0;
-}
-
-static int ksu419_acc_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	if (ksu419_should_mask())
-		pr_info_once("selinux_hide: sel_write_access hit (uid=%u) [kprobe fallback]\n",
-			     current_uid().val);
-	return 0;
-}
-
-static struct kprobe ksu419_ctx_kp = {
-	.symbol_name = "sel_write_context",
-	.pre_handler = ksu419_ctx_pre,
-};
-static struct kprobe ksu419_acc_kp = {
-	.symbol_name = "sel_write_access",
-	.pre_handler = ksu419_acc_pre,
-};
-static bool ksu419_ctx_kp_reg, ksu419_acc_kp_reg;
-
-static void ksu419_hook_fallback_kprobes(void)
+static void ksu419_remove_text_hook(struct ksu419_text_hook *h, const char *name)
 {
 	int ret;
 
-	if (!ksu419_context_hooked) {
-		ret = register_kprobe(&ksu419_ctx_kp);
-		if (ret)
-			pr_warn("selinux_hide: kprobe sel_write_context err: %d\n",
-				ret);
-		else {
-			ksu419_ctx_kp_reg = true;
-			pr_info("selinux_hide: kprobe sel_write_context installed (observe only)\n");
-		}
+	if (!h->installed || !h->target)
+		return;
+
+	ret = ksu_patch_text(h->target, &h->saved_insn, sizeof(h->saved_insn),
+			     KSU_PATCH_TEXT_FLUSH_DCACHE | KSU_PATCH_TEXT_FLUSH_ICACHE);
+	if (ret)
+		pr_err("selinux_hide: restore %s err: %d\n", name, ret);
+
+	if (h->trampoline) {
+		vfree(h->trampoline);
+		h->trampoline = NULL;
 	}
-	if (!ksu419_access_hooked) {
-		ret = register_kprobe(&ksu419_acc_kp);
-		if (ret)
-			pr_warn("selinux_hide: kprobe sel_write_access err: %d\n",
-				ret);
-		else {
-			ksu419_acc_kp_reg = true;
-			pr_info("selinux_hide: kprobe sel_write_access installed (observe only)\n");
-		}
-	}
+	h->installed = false;
 }
 
 static void ksu419_enable_stage2(void)
 {
-	int ret;
+	int rc, ra;
 
 	WRITE_ONCE(ksu_selinux_hide_enabled, true);
 	WRITE_ONCE(ksu_selinux_hide_running, true);
 
-	ret = ksu419_hook_write_op();
-	if (ret)
-		pr_warn("selinux_hide: write_op hooks incomplete (%d), trying kprobe fallback\n",
-			ret);
+	rc = ksu419_install_text_hook(&ksu419_ctx_hook, "sel_write_context",
+				      my_write_context, &ksu419_orig_context_write);
+	ra = ksu419_install_text_hook(&ksu419_acc_hook, "sel_write_access",
+				      my_write_access, &ksu419_orig_access_write);
 
-	if (!ksu419_context_hooked || !ksu419_access_hooked)
-		ksu419_hook_fallback_kprobes();
-
-	pr_info("selinux_hide: stage 2 armed (context=%d access=%d running=1)\n",
-		ksu419_context_hooked, ksu419_access_hooked);
+	pr_info("selinux_hide: stage 2b armed (context=%d access=%d running=1)\n",
+		!rc, !ra);
 }
 
 static struct delayed_work ksu419_probe_work;
@@ -1672,8 +1639,7 @@ static void ksu419_probe_fn(struct work_struct *w)
 		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
 		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
 	} else if (rc) {
-		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n",
-		       rc);
+		pr_err("selinux_hide: backup build failed (%d), stopped\n", rc);
 	} else {
 		pr_info("selinux_hide: stage 1 OK\n");
 		ksu419_enable_stage2();
@@ -1682,7 +1648,7 @@ static void ksu419_probe_fn(struct work_struct *w)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2 init\n");
+	pr_info("selinux_hide: 4.19 stage 1+2b (text trampoline)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
@@ -1692,11 +1658,9 @@ void __exit ksu_selinux_hide_exit(void)
 {
 	cancel_delayed_work_sync(&ksu419_probe_work);
 	unregister_kprobe(&ksu419_load_kp);
-	if (ksu419_ctx_kp_reg)
-		unregister_kprobe(&ksu419_ctx_kp);
-	if (ksu419_acc_kp_reg)
-		unregister_kprobe(&ksu419_acc_kp);
 	WRITE_ONCE(ksu_selinux_hide_running, false);
+	ksu419_remove_text_hook(&ksu419_ctx_hook, "sel_write_context");
+	ksu419_remove_text_hook(&ksu419_acc_hook, "sel_write_access");
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
