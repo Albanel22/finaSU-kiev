@@ -1542,6 +1542,57 @@ else:
 FIX19
 [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
 
+# ==================== 4e. FIX 20 : pmd_leaf/pud_leaf manquants (4.19 arm64) ====================
+python3 - "$KSU_DIR" <<'FIX20' 2>&1 | tee -a "$AUDIT"
+import os, sys
+ksu = sys.argv[1]
+target = None
+for dp, dn, fn in os.walk(ksu):
+    for f in fn:
+        if not f.endswith('.c'):
+            continue
+        p = os.path.join(dp, f)
+        c = open(p, encoding='utf-8', errors='replace').read()
+        if 'unsigned long phys_from_virt(unsigned long addr, int *err)' in c:
+            target = p
+            break
+    if target:
+        break
+
+if not target:
+    sys.exit("❌ phys_from_virt introuvable (chemin de patch_memory.c différent ?)")
+
+c = open(target, encoding='utf-8', errors='replace').read()
+MARK = "KSU_PMD_LEAF_COMPAT_419"
+if MARK not in c:
+    compat = (
+        "\n/* " + MARK + " : ce noyau definit pmd_sect/pud_sect mais pas\n"
+        " * pmd_leaf/pud_leaf/p4d_leaf. Sans elles, pmd_bad()/pud_bad()\n"
+        " * traitent un mapping par bloc valide comme une erreur, et\n"
+        " * phys_from_virt() echoue (-ENOENT) sur toute adresse mappee\n"
+        " * par bloc plutot que page par page. */\n"
+        "#ifndef pmd_leaf\n"
+        "#define pmd_leaf(pmd) pmd_sect(pmd)\n"
+        "#endif\n"
+        "#ifndef pud_leaf\n"
+        "#define pud_leaf(pud) pud_sect(pud)\n"
+        "#endif\n"
+        "#ifndef p4d_leaf\n"
+        "#define p4d_leaf(p4d) (0)\n"
+        "#endif\n\n"
+    )
+    anchor = "unsigned long phys_from_virt(unsigned long addr, int *err)"
+    idx = c.find(anchor)
+    if idx < 0:
+        sys.exit("❌ ancre phys_from_virt perdue au second passage")
+    c = c[:idx] + compat + c[idx:]
+    open(target, "w", encoding='utf-8').write(c)
+    print("✅ %s : pmd_leaf/pud_leaf/p4d_leaf ajoutés" % os.path.relpath(target, ksu))
+else:
+    print("ℹ️ déjà corrigé")
+FIX20
+[ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+
 # ==================== 5. CONFIG ====================
 export ARCH=arm64 SUBARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
