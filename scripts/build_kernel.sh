@@ -1348,8 +1348,8 @@ cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
  * Stage 1+2b (4.19)
  * 1) kprobe security_load_policy -> capture + backup
- * 2b) hook .text sel_write_context/access avec saut ABSOLU
- *     (LDR X16 + BR X16) : B +/-128MB insuffisant module <-> kernel
+ * 2b) hook .text via aarch64_insn_patch_text (meme voie que kprobes)
+ *     ksu_patch_text/phys_from_virt renvoie -ENOENT sur ce device
  */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
@@ -1358,6 +1358,7 @@ cat > /tmp/ksu419_stub.c <<'STUBEOF'
 #include <linux/cred.h>
 #include <linux/moduleloader.h>
 #include <linux/uaccess.h>
+#include <asm/insn.h>
 #include "ss/policydb.h"
 
 typedef ssize_t (*ksu419_txn_write_fn)(struct file *, char *, size_t);
@@ -1469,7 +1470,7 @@ out:
 	return rc;
 }
 
-/* ---- stage 2b : saut absolu AArch64 ---- */
+/* ---- stage 2b ---- */
 
 static bool ksu419_should_mask(void)
 {
@@ -1478,16 +1479,10 @@ static bool ksu419_should_mask(void)
 	       current_uid().val >= 10000;
 }
 
-/*
- * Sequence 16 octets (4 x u32) :
- *   LDR X16, #8      // charge le .quad suivant (PC+8)
- *   BR  X16
- *   .quad target
- * Imm19=2 pour LDR literal 64-bit (offset 8 octets depuis l'insn LDR).
- */
-#define KSU419_LDR_X16_8  0x58000050u  /* LDR X16, #8 */
-#define KSU419_BR_X16     0xD61F0200u  /* BR X16 */
+#define KSU419_LDR_X16_8  0x58000050u
+#define KSU419_BR_X16     0xD61F0200u
 #define KSU419_ABS_HOOK_LEN 16
+#define KSU419_ABS_NSLOT  4
 
 static void ksu419_fill_abs_jump(u32 *slot, void *to)
 {
@@ -1499,10 +1494,26 @@ static void ksu419_fill_abs_jump(u32 *slot, void *to)
 	slot[3] = (u32)(dest >> 32);
 }
 
+/* Patch N instructions via API kprobe (pas phys_from_virt) */
+static int ksu419_patch_insns(void *addr, const u32 *insns, int n)
+{
+	void *addrs[8];
+	u32 tmp[8];
+	int i;
+
+	if (n > 8)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		addrs[i] = (u8 *)addr + i * 4;
+		tmp[i] = insns[i];
+	}
+	return aarch64_insn_patch_text(addrs, tmp, n);
+}
+
 struct ksu419_text_hook {
 	void *target;
-	void *trampoline;	/* insn0 + abs jump to target+4 */
-	u32 saved[4];		/* 16 octets ecrases a l'entree */
+	void *trampoline;
+	u32 saved[KSU419_ABS_NSLOT];
 	bool installed;
 };
 
@@ -1542,9 +1553,9 @@ static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name
 {
 	void *addr;
 	u32 *tramp;
-	u32 jump[4];
+	u32 jump[KSU419_ABS_NSLOT];
 	u32 first;
-	int ret;
+	int ret, i;
 
 	addr = find_kernel_symbol_exact(name);
 	if (!addr) {
@@ -1556,11 +1567,6 @@ static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name
 
 	first = *(volatile u32 *)addr;
 
-	/*
-	 * Trampoline (executable) :
-	 *   [0]   premiere insn originale (prologue type STP : OK a reloger)
-	 *   [1..] saut absolu vers addr+4
-	 */
 	tramp = module_alloc(32);
 	if (!tramp) {
 		pr_err("selinux_hide: module_alloc trampoline failed for %s\n",
@@ -1570,15 +1576,15 @@ static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name
 	tramp[0] = first;
 	ksu419_fill_abs_jump(&tramp[1], (u8 *)addr + 4);
 
-	/* Sauvegarder 16 octets a l'entree (remplaces par saut abs vers nous) */
-	memcpy(h->saved, addr, KSU419_ABS_HOOK_LEN);
+	for (i = 0; i < KSU419_ABS_NSLOT; i++)
+		h->saved[i] = ((volatile u32 *)addr)[i];
+
 	ksu419_fill_abs_jump(jump, replacement);
 
-	ret = ksu_patch_text(addr, jump, KSU419_ABS_HOOK_LEN,
-			     KSU_PATCH_TEXT_FLUSH_DCACHE | KSU_PATCH_TEXT_FLUSH_ICACHE);
+	ret = ksu419_patch_insns(addr, jump, KSU419_ABS_NSLOT);
 	if (ret) {
-		pr_err("selinux_hide: patch_text %s (.text abs) err: %d\n", name,
-		       ret);
+		pr_err("selinux_hide: aarch64_insn_patch_text %s err: %d\n",
+		       name, ret);
 		vfree(tramp);
 		return ret;
 	}
@@ -1588,7 +1594,8 @@ static int ksu419_install_text_hook(struct ksu419_text_hook *h, const char *name
 	h->installed = true;
 	*orig_fn = (ksu419_txn_write_fn)tramp;
 
-	pr_info("selinux_hide: text hook %s OK (tramp=%px abs)\n", name, tramp);
+	pr_info("selinux_hide: text hook %s OK (tramp=%px insn_patch)\n", name,
+		tramp);
 	return 0;
 }
 
@@ -1599,8 +1606,7 @@ static void ksu419_remove_text_hook(struct ksu419_text_hook *h, const char *name
 	if (!h->installed || !h->target)
 		return;
 
-	ret = ksu_patch_text(h->target, h->saved, KSU419_ABS_HOOK_LEN,
-			     KSU_PATCH_TEXT_FLUSH_DCACHE | KSU_PATCH_TEXT_FLUSH_ICACHE);
+	ret = ksu419_patch_insns(h->target, h->saved, KSU419_ABS_NSLOT);
 	if (ret)
 		pr_err("selinux_hide: restore %s err: %d\n", name, ret);
 
@@ -1645,7 +1651,7 @@ static void ksu419_probe_fn(struct work_struct *w)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2b (abs text trampoline)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2b (insn_patch_text)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
