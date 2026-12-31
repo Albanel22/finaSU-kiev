@@ -1346,70 +1346,65 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1 : kprobe sur security_load_policy — capture SANS dormir (pas de
- * mutex, pas de vmalloc dans le handler : tampon preallloue a l'init).
- * Stage 2a : kretprobe sur sel_write_context — lecture seule du backup une
- * fois construit, SANS verrou (plus de mutation apres construction). */
+ * Stage 1 : identique a la version stable (kprobe security_load_policy,
+ * mutex+vmalloc dans le pre_handler -> prouve sans danger sur ce device).
+ * Stage 2a : kretprobe sur sel_write_context, masquage reel. Contrairement
+ * a la tentative precedente, on n'appelle plus string_to_context_struct /
+ * context_struct_to_string via un pointeur resolu par kallsyms (suspect
+ * numero 1 du bootloop : violation CFI probable sur un appel indirect vers
+ * une fonction static). On recopie leur logique comme nos PROPRES fonctions,
+ * appelees normalement -- memes briques (hashtab_search, mls_context_to_sid,
+ * policydb_context_isvalid) que rules.c utilise deja avec succes ailleurs
+ * dans ce driver. */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/kprobes.h>
 #include <linux/vmalloc.h>
 #include <linux/cred.h>
 #include "ss/policydb.h"
-#include "infra/symbol_resolver.h"
+#include "ss/mls.h"
 
 bool ksu_selinux_hide_enabled __read_mostly = false;
 bool ksu_selinux_hide_running __read_mostly = false;
 
-/* ===================== Stage 1 : capture + backup ===================== */
+/* ===================== Stage 1 : identique a la version stable ===================== */
 
-#define KSU419_CAP_CAPACITY (8 * 1024 * 1024) /* 8 Mio, large marge pour une sepolicy */
-
-static void *ksu419_cap_buf;      /* preallloue a l'init, jamais dans un handler */
 static void *ksu419_orig_data;
 static size_t ksu419_orig_len;
-static atomic_t ksu419_capture_claimed = ATOMIC_INIT(0);
-static bool ksu419_orig_captured __read_mostly;
+static bool ksu419_orig_captured;
+static DEFINE_MUTEX(ksu419_capture_mutex);
 
 static struct policydb ksu419_backup_db;
 static struct sidtab ksu419_backup_sidtab;
-static bool ksu419_backup_ready __read_mostly;
-static DEFINE_MUTEX(ksu419_backup_mutex); /* uniquement pour la CONSTRUCTION (workqueue) */
+static bool ksu419_backup_ready;
+static DEFINE_MUTEX(ksu419_backup_mutex);
 
-/* security_load_policy(struct selinux_state *, void *data, size_t len)
- * aarch64 ABI : x0=state, x1=data, x2=len
- * IMPORTANT : ce handler ne doit JAMAIS dormir (pas de mutex, pas d'alloc). */
 static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	void *data;
-	size_t len;
-
-	data = (void *)regs->regs[1];
-	len  = (size_t)regs->regs[2];
+	void *data = (void *)regs->regs[1];
+	size_t len = (size_t)regs->regs[2];
 
 	if (!data || !len)
 		return 0;
 
-	/* Un seul capteur : le premier appel gagne, cmpxchg sans verrou. */
-	if (atomic_cmpxchg(&ksu419_capture_claimed, 0, 1) != 0)
-		return 0;
+	mutex_lock(&ksu419_capture_mutex);
+	if (!ksu419_orig_captured) {
+		void *copy = vmalloc(len);
 
-	if (!ksu419_cap_buf) {
-		pr_err("selinux_hide: capture buffer not allocated, skipping\n");
-		return 0;
+		if (copy) {
+			memcpy(copy, data, len);
+			if (ksu419_orig_data)
+				vfree(ksu419_orig_data);
+			ksu419_orig_data = copy;
+			ksu419_orig_len = len;
+			ksu419_orig_captured = true;
+			pr_info("selinux_hide: captured original policy load (%zu bytes)\n",
+				len);
+		} else {
+			pr_err("selinux_hide: vmalloc capture failed\n");
+		}
 	}
-	if (len > KSU419_CAP_CAPACITY) {
-		pr_err("selinux_hide: policy blob too large (%zu > %d), skipping\n",
-		       len, KSU419_CAP_CAPACITY);
-		return 0;
-	}
-
-	memcpy(ksu419_cap_buf, data, len);
-	ksu419_orig_data = ksu419_cap_buf;
-	ksu419_orig_len = len;
-	smp_wmb();
-	WRITE_ONCE(ksu419_orig_captured, true);
-	pr_info("selinux_hide: captured original policy load (%zu bytes)\n", len);
+	mutex_unlock(&ksu419_capture_mutex);
 	return 0;
 }
 
@@ -1420,23 +1415,10 @@ static struct kprobe ksu419_load_kp = {
 
 static int ksu419_hook_load(void)
 {
-	int ret;
+	int ret = register_kprobe(&ksu419_load_kp);
 
-	/* vmalloc ici est sain : on est dans ksu_selinux_hide_init(), contexte
-	 * normal (process/init), pas dans un handler de sonde. */
-	ksu419_cap_buf = vmalloc(KSU419_CAP_CAPACITY);
-	if (!ksu419_cap_buf) {
-		pr_err("selinux_hide: failed to preallocate %d-byte capture buffer\n",
-		       KSU419_CAP_CAPACITY);
-		return -ENOMEM;
-	}
-
-	ret = register_kprobe(&ksu419_load_kp);
 	if (ret) {
-		pr_err("selinux_hide: register_kprobe(security_load_policy) err: %d\n",
-		       ret);
-		vfree(ksu419_cap_buf);
-		ksu419_cap_buf = NULL;
+		pr_err("selinux_hide: register_kprobe(security_load_policy) err: %d\n", ret);
 		return ret;
 	}
 	pr_info("selinux_hide: kprobe on security_load_policy installed\n");
@@ -1453,11 +1435,10 @@ static int ksu419_build_backup(void)
 		rc = 0;
 		goto out;
 	}
-	if (!READ_ONCE(ksu419_orig_captured)) {
+	if (!ksu419_orig_captured) {
 		rc = -EAGAIN;
 		goto out;
 	}
-	smp_rmb();
 
 	memset(&pf, 0, sizeof(pf));
 	pf.data = ksu419_orig_data;
@@ -1479,10 +1460,7 @@ static int ksu419_build_backup(void)
 		goto out;
 	}
 
-	/* Plus aucune ecriture dans backup_db/backup_sidtab apres ce point :
-	 * les lectures (stage 2a) n'ont donc besoin d'aucun verrou. */
-	smp_wmb();
-	WRITE_ONCE(ksu419_backup_ready, true);
+	ksu419_backup_ready = true;
 	pr_info("selinux_hide: backup policy built (policyvers=%u)\n",
 		ksu419_backup_db.policyvers);
 	rc = 0;
@@ -1491,31 +1469,115 @@ out:
 	return rc;
 }
 
-static struct delayed_work ksu419_probe_work;
-static void ksu419_probe_fn(struct work_struct *w)
-{
-	int rc = ksu419_build_backup();
+/* ===================== Stage 2a : masquage reel, sans appel indirect ===================== */
 
-	if (rc == -EAGAIN) {
-		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
-		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
-	} else if (rc) {
-		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n", rc);
-	} else {
-		pr_info("selinux_hide: stage 1 OK, arming stage 2a (sel_write_context)\n");
-	}
+/* Copie adaptee de string_to_context_struct() (security/selinux/ss/services.c).
+ * Memes briques (hashtab_search, mls_context_to_sid, policydb_context_isvalid)
+ * que celles deja utilisees avec succes par rules.c dans ce driver. */
+static int ksu419_string_to_context_struct(struct policydb *pol, struct sidtab *sidtabp,
+					   char *scontext, struct context *ctx, u32 def_sid)
+{
+	struct role_datum *role;
+	struct type_datum *typdatum;
+	struct user_datum *usrdatum;
+	char *scontextp, *p, oldc;
+	int rc = -EINVAL;
+
+	context_init(ctx);
+
+	scontextp = scontext;
+
+	p = scontextp;
+	while (*p && *p != ':')
+		p++;
+	if (*p == 0)
+		goto out;
+	*p++ = 0;
+
+	usrdatum = hashtab_search(pol->p_users.table, scontextp);
+	if (!usrdatum)
+		goto out;
+	ctx->user = usrdatum->value;
+
+	scontextp = p;
+	while (*p && *p != ':')
+		p++;
+	if (*p == 0)
+		goto out;
+	*p++ = 0;
+
+	role = hashtab_search(pol->p_roles.table, scontextp);
+	if (!role)
+		goto out;
+	ctx->role = role->value;
+
+	scontextp = p;
+	while (*p && *p != ':')
+		p++;
+	oldc = *p;
+	*p++ = 0;
+
+	typdatum = hashtab_search(pol->p_types.table, scontextp);
+	if (!typdatum || typdatum->attribute)
+		goto out;
+	ctx->type = typdatum->value;
+
+	rc = mls_context_to_sid(pol, oldc, p, ctx, sidtabp, def_sid);
+	if (rc)
+		goto out;
+
+	rc = -EINVAL;
+	if (!policydb_context_isvalid(pol, ctx))
+		goto out;
+	rc = 0;
+out:
+	if (rc)
+		context_destroy(ctx);
+	return rc;
 }
 
-/* ===================== Stage 2a : masquage du contexte ===================== */
+/* Copie adaptee de context_struct_to_string() (meme fichier). */
+static int ksu419_context_struct_to_string(struct policydb *p, struct context *context,
+					   char **scontext, u32 *scontext_len)
+{
+	char *scontextp;
 
-typedef int (*ksu419_string_to_context_struct_fn)(struct policydb *pol, struct sidtab *sidtabp,
-						   char *scontext, struct context *ctx, u32 def_sid);
-typedef int (*ksu419_context_struct_to_string_fn)(struct policydb *p, struct context *context,
-						   char **scontext, u32 *scontext_len);
+	if (scontext)
+		*scontext = NULL;
+	*scontext_len = 0;
 
-static ksu419_string_to_context_struct_fn ksu419_string_to_context_struct;
-static ksu419_context_struct_to_string_fn ksu419_context_struct_to_string;
-static bool ksu419_ctx_helpers_ready;
+	if (context->len) {
+		*scontext_len = context->len;
+		if (scontext) {
+			*scontext = kstrdup(context->str, GFP_ATOMIC);
+			if (!(*scontext))
+				return -ENOMEM;
+		}
+		return 0;
+	}
+
+	*scontext_len += strlen(sym_name(p, SYM_USERS, context->user - 1)) + 1;
+	*scontext_len += strlen(sym_name(p, SYM_ROLES, context->role - 1)) + 1;
+	*scontext_len += strlen(sym_name(p, SYM_TYPES, context->type - 1)) + 1;
+	*scontext_len += mls_compute_context_len(p, context);
+
+	if (!scontext)
+		return 0;
+
+	scontextp = kmalloc(*scontext_len, GFP_ATOMIC);
+	if (!scontextp)
+		return -ENOMEM;
+	*scontext = scontextp;
+
+	scontextp += sprintf(scontextp, "%s:%s:%s",
+			     sym_name(p, SYM_USERS, context->user - 1),
+			     sym_name(p, SYM_ROLES, context->role - 1),
+			     sym_name(p, SYM_TYPES, context->type - 1));
+
+	mls_sid_to_context(p, context, &scontextp);
+	*scontextp = 0;
+	return 0;
+}
 
 struct ksu419_ctx_entry_data {
 	char *saved_input;
@@ -1524,8 +1586,7 @@ struct ksu419_ctx_entry_data {
 };
 
 /* sel_write_context(struct file *file, char *buf, size_t size)
- * aarch64 ABI : x0=file, x1=buf, x2=size
- * entry_handler : GFP_ATOMIC n'alloue jamais en dormant, c'est sain ici. */
+ * aarch64 ABI : x0=file, x1=buf, x2=size */
 static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ksu419_ctx_entry_data *data = (void *)ri->data;
@@ -1536,8 +1597,7 @@ static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	data->saved_input = NULL;
 	data->size = 0;
 
-	if (!ksu419_ctx_helpers_ready || !READ_ONCE(ksu419_backup_ready) ||
-	    current_uid().val < 10000 || !buf || !size)
+	if (!READ_ONCE(ksu419_backup_ready) || current_uid().val < 10000 || !buf || !size)
 		return 0;
 
 	data->saved_input = kmemdup_nul(buf, size, GFP_ATOMIC);
@@ -1548,9 +1608,6 @@ static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	return 0;
 }
 
-/* return handler : AUCUN verrou. backup_db/backup_sidtab sont immuables une
- * fois ksu419_backup_ready passe a true (barriere smp_wmb/smp_rmb ci-dessus),
- * donc des lectures concurrentes sans lock sont sures. */
 static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ksu419_ctx_entry_data *data = (void *)ri->data;
@@ -1603,34 +1660,37 @@ static struct kretprobe ksu419_ctx_krp = {
 	.data_size = sizeof(struct ksu419_ctx_entry_data),
 	.maxactive = 20,
 };
+static bool ksu419_ctx_kp_reg;
 
-static int ksu419_hook_context(void)
+static void ksu419_enable_stage2a(void)
 {
-	int ret;
+	int ret = register_kretprobe(&ksu419_ctx_krp);
 
-	ksu419_string_to_context_struct =
-		(void *)find_kernel_symbol_exact("string_to_context_struct");
-	ksu419_context_struct_to_string =
-		(void *)find_kernel_symbol_exact("context_struct_to_string");
-
-	if (!ksu419_string_to_context_struct || !ksu419_context_struct_to_string) {
-		pr_err("selinux_hide: stage 2a helpers not resolved (string_to_context_struct=%d context_struct_to_string=%d)\n",
-		       !!ksu419_string_to_context_struct, !!ksu419_context_struct_to_string);
-		return -ENOENT;
-	}
-	ksu419_ctx_helpers_ready = true;
-
-	ret = register_kretprobe(&ksu419_ctx_krp);
 	if (ret) {
-		pr_err("selinux_hide: register_kretprobe(sel_write_context) err: %d\n", ret);
-		ksu419_ctx_helpers_ready = false;
-		return ret;
+		pr_warn("selinux_hide: kretprobe sel_write_context err: %d\n", ret);
+		return;
 	}
-	pr_info("selinux_hide: kretprobe on sel_write_context installed (stage 2a active)\n");
-	return 0;
+	ksu419_ctx_kp_reg = true;
+	WRITE_ONCE(ksu_selinux_hide_enabled, true);
+	WRITE_ONCE(ksu_selinux_hide_running, true);
+	pr_info("selinux_hide: kretprobe sel_write_context installed (stage 2a active, masquage reel)\n");
 }
 
-/* ===================== API exportee (inutilisee sur ce chemin) ===================== */
+static struct delayed_work ksu419_probe_work;
+static void ksu419_probe_fn(struct work_struct *w)
+{
+	int rc = ksu419_build_backup();
+
+	if (rc == -EAGAIN) {
+		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
+		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
+	} else if (rc) {
+		pr_err("selinux_hide: backup build failed (%d), stopped\n", rc);
+	} else {
+		pr_info("selinux_hide: stage 1 OK\n");
+		ksu419_enable_stage2a();
+	}
+}
 
 ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
@@ -1646,9 +1706,8 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2a (kprobe load + kretprobe context)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2a (reimplementation locale, sans appel indirect)\n");
 	ksu419_hook_load();
-	ksu419_hook_context();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
 }
@@ -1656,11 +1715,10 @@ void __init ksu_selinux_hide_init(void)
 void __exit ksu_selinux_hide_exit(void)
 {
 	cancel_delayed_work_sync(&ksu419_probe_work);
-	if (ksu419_ctx_helpers_ready)
-		unregister_kretprobe(&ksu419_ctx_krp);
 	unregister_kprobe(&ksu419_load_kp);
-	if (ksu419_cap_buf)
-		vfree(ksu419_cap_buf);
+	if (ksu419_ctx_kp_reg)
+		unregister_kretprobe(&ksu419_ctx_krp);
+	WRITE_ONCE(ksu_selinux_hide_running, false);
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
@@ -1675,7 +1733,6 @@ void ksu_selinux_hide_handle_post_fs_data(void)
 {
 }
 STUBEOF
-
 python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
 import os, sys
 ksu = sys.argv[1]
