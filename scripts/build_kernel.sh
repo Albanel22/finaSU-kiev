@@ -1346,24 +1346,23 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1 : on intercepte le tout premier chargement de
- * /sys/fs/selinux/load (la politique d'origine, avant injection
- * KernelSU), puis on la recharge dans un policydb/sidtab separes avec
- * les memes fonctions que le noyau. Ce stage ne fait que verifier que
- * ca marche (dmesg) ; le masquage reel (my_write_context /
- * my_write_access / my_setprocattr) reste desactive. */
+ * Stage 1 : kprobe sur security_load_policy (capture + reconstruction backup).
+ * Stage 2a : kretprobe sur sel_write_context (masquage de /sys/fs/selinux/context
+ *            pour les UID applicatifs, via la politique d'origine sauvegardée).
+ * sel_write_access (stage 2b) reste a faire : context_struct_compute_av est
+ * une fonction statique bien plus lourde, pas encore reimplementee ici. */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
+#include <linux/kprobes.h>
+#include <linux/vmalloc.h>
+#include <linux/cred.h>
 #include "ss/policydb.h"
-
-enum ksu419_sel_inos {
-	KSU419_SEL_ROOT_INO = 2,
-	KSU419_SEL_LOAD,
-};
-typedef ssize_t (*ksu419_write_fn)(struct file *, char *, size_t);
+#include "infra/symbol_resolver.h"
 
 bool ksu_selinux_hide_enabled __read_mostly = false;
 bool ksu_selinux_hide_running __read_mostly = false;
+
+/* ===================== Stage 1 : capture + backup ===================== */
 
 static void *ksu419_orig_data;
 static size_t ksu419_orig_len;
@@ -1375,47 +1374,56 @@ static struct sidtab ksu419_backup_sidtab;
 static bool ksu419_backup_ready;
 static DEFINE_MUTEX(ksu419_backup_mutex);
 
-static ksu419_write_fn *ksu419_load_slot;
-static ksu419_write_fn ksu419_orig_load;
-
-static ssize_t ksu419_write_load(struct file *file, char *buf, size_t size)
+/* security_load_policy(struct selinux_state *, void *data, size_t len)
+ * aarch64 ABI : x0=state, x1=data, x2=len */
+static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 {
+	void *data;
+	size_t len;
+
+	data = (void *)regs->regs[1];
+	len  = (size_t)regs->regs[2];
+
+	if (!data || !len)
+		return 0;
+
 	mutex_lock(&ksu419_capture_mutex);
-	if (!ksu419_orig_captured && size > 0) {
-		void *copy = kmemdup(buf, size, GFP_KERNEL);
+	if (!ksu419_orig_captured) {
+		void *copy = vmalloc(len);
 
 		if (copy) {
+			memcpy(copy, data, len);
+			if (ksu419_orig_data)
+				vfree(ksu419_orig_data);
 			ksu419_orig_data = copy;
-			ksu419_orig_len = size;
+			ksu419_orig_len = len;
 			ksu419_orig_captured = true;
-			pr_info("selinux_hide: captured original policy load (%zu bytes)\n", size);
+			pr_info("selinux_hide: captured original policy load (%zu bytes)\n",
+				len);
 		} else {
-			pr_err("selinux_hide: kmemdup failed capturing original policy\n");
+			pr_err("selinux_hide: vmalloc capture failed\n");
 		}
 	}
 	mutex_unlock(&ksu419_capture_mutex);
-
-	return ksu419_orig_load(file, buf, size);
+	return 0;
 }
+
+static struct kprobe ksu419_load_kp = {
+	.symbol_name = "security_load_policy",
+	.pre_handler = ksu419_load_pre,
+};
 
 static int ksu419_hook_load(void)
 {
-	ksu419_write_fn *table = find_kernel_symbol_exact("write_op");
-	ksu419_write_fn hook = ksu419_write_load;
 	int ret;
 
-	if (!table) {
-		pr_err("selinux_hide: write_op not found, cannot hook SEL_LOAD\n");
-		return -ENOENT;
-	}
-	ksu419_load_slot = &table[KSU419_SEL_LOAD];
-	ksu419_orig_load = *ksu419_load_slot;
-	ret = ksu_patch_text(ksu419_load_slot, &hook, sizeof(hook), KSU_PATCH_TEXT_FLUSH_DCACHE);
+	ret = register_kprobe(&ksu419_load_kp);
 	if (ret) {
-		pr_err("selinux_hide: patch_text SEL_LOAD err: %d\n", ret);
+		pr_err("selinux_hide: register_kprobe(security_load_policy) err: %d\n",
+		       ret);
 		return ret;
 	}
-	pr_info("selinux_hide: SEL_LOAD hook installed\n");
+	pr_info("selinux_hide: kprobe on security_load_policy installed\n");
 	return 0;
 }
 
@@ -1434,10 +1442,13 @@ static int ksu419_build_backup(void)
 		goto out;
 	}
 
+	memset(&pf, 0, sizeof(pf));
 	pf.data = ksu419_orig_data;
 	pf.len = ksu419_orig_len;
 
 	memset(&ksu419_backup_db, 0, sizeof(ksu419_backup_db));
+	memset(&ksu419_backup_sidtab, 0, sizeof(ksu419_backup_sidtab));
+
 	rc = policydb_read(&ksu419_backup_db, &pf);
 	if (rc) {
 		pr_err("selinux_hide: backup policydb_read failed: %d\n", rc);
@@ -1446,7 +1457,8 @@ static int ksu419_build_backup(void)
 
 	rc = policydb_load_isids(&ksu419_backup_db, &ksu419_backup_sidtab);
 	if (rc) {
-		pr_err("selinux_hide: backup policydb_load_isids failed: %d\n", rc);
+		pr_err("selinux_hide: backup policydb_load_isids failed: %d\n",
+		       rc);
 		policydb_destroy(&ksu419_backup_db);
 		goto out;
 	}
@@ -1469,11 +1481,136 @@ static void ksu419_probe_fn(struct work_struct *w)
 		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
 		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
 	} else if (rc) {
-		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n", rc);
+		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n",
+		       rc);
 	} else {
-		pr_info("selinux_hide: stage 1 OK - masking not yet wired (stage 2)\n");
+		pr_info("selinux_hide: stage 1 OK, arming stage 2a (sel_write_context)\n");
 	}
 }
+
+/* ===================== Stage 2a : masquage du contexte ===================== */
+
+typedef int (*ksu419_string_to_context_struct_fn)(struct policydb *pol, struct sidtab *sidtabp,
+						   char *scontext, struct context *ctx, u32 def_sid);
+typedef int (*ksu419_context_struct_to_string_fn)(struct policydb *p, struct context *context,
+						   char **scontext, u32 *scontext_len);
+
+static ksu419_string_to_context_struct_fn ksu419_string_to_context_struct;
+static ksu419_context_struct_to_string_fn ksu419_context_struct_to_string;
+static bool ksu419_ctx_helpers_ready;
+
+struct ksu419_ctx_entry_data {
+	char *saved_input;
+	char *buf;
+	size_t size;
+};
+
+/* sel_write_context(struct file *file, char *buf, size_t size)
+ * aarch64 ABI : x0=file, x1=buf, x2=size */
+static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ksu419_ctx_entry_data *data = (void *)ri->data;
+	char *buf = (char *)regs->regs[1];
+	size_t size = (size_t)regs->regs[2];
+
+	data->buf = NULL;
+	data->saved_input = NULL;
+	data->size = 0;
+
+	if (!ksu419_ctx_helpers_ready || !READ_ONCE(ksu419_backup_ready) ||
+	    current_uid().val < 10000 || !buf || !size)
+		return 0;
+
+	/* La fonction d'origine ecrase buf avec son resultat : on garde une
+	 * copie de la chaine d'entree AVANT qu'elle ne tourne. */
+	data->saved_input = kmemdup_nul(buf, size, GFP_ATOMIC);
+	if (!data->saved_input)
+		return 0;
+	data->buf = buf;
+	data->size = size;
+	return 0;
+}
+
+static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ksu419_ctx_entry_data *data = (void *)ri->data;
+	struct context ctx;
+	char *canon = NULL;
+	u32 len = 0;
+	int rc;
+
+	if (!data->saved_input)
+		return 0;
+
+	mutex_lock(&ksu419_backup_mutex);
+
+	rc = ksu419_string_to_context_struct(&ksu419_backup_db, &ksu419_backup_sidtab,
+					     data->saved_input, &ctx, SECSID_NULL);
+	if (rc) {
+		/* Type/role/user inconnu de la politique d'origine (ex: domaine
+		 * injecte par KernelSU) -> on refuse comme le ferait un noyau stock. */
+		regs->regs[0] = (unsigned long)-EINVAL;
+		goto out_unlock;
+	}
+
+	rc = ksu419_context_struct_to_string(&ksu419_backup_db, &ctx, &canon, &len);
+	context_destroy(&ctx);
+	if (rc || !canon) {
+		regs->regs[0] = (unsigned long)-EINVAL;
+		goto out_unlock;
+	}
+
+	if (len > data->size) {
+		kfree(canon);
+		regs->regs[0] = (unsigned long)-ERANGE;
+		goto out_unlock;
+	}
+
+	memcpy(data->buf, canon, len);
+	kfree(canon);
+	regs->regs[0] = len;
+
+out_unlock:
+	mutex_unlock(&ksu419_backup_mutex);
+	kfree(data->saved_input);
+	return 0;
+}
+
+static struct kretprobe ksu419_ctx_krp = {
+	.kp.symbol_name = "sel_write_context",
+	.entry_handler = ksu419_ctx_entry,
+	.handler = ksu419_ctx_ret,
+	.data_size = sizeof(struct ksu419_ctx_entry_data),
+	.maxactive = 20,
+};
+
+static int ksu419_hook_context(void)
+{
+	int ret;
+
+	ksu419_string_to_context_struct =
+		(void *)find_kernel_symbol_exact("string_to_context_struct");
+	ksu419_context_struct_to_string =
+		(void *)find_kernel_symbol_exact("context_struct_to_string");
+
+	if (!ksu419_string_to_context_struct || !ksu419_context_struct_to_string) {
+		pr_err("selinux_hide: stage 2a helpers not resolved (string_to_context_struct=%d context_struct_to_string=%d)\n",
+		       !!ksu419_string_to_context_struct, !!ksu419_context_struct_to_string);
+		return -ENOENT;
+	}
+	ksu419_ctx_helpers_ready = true;
+
+	ret = register_kretprobe(&ksu419_ctx_krp);
+	if (ret) {
+		pr_err("selinux_hide: register_kretprobe(sel_write_context) err: %d\n", ret);
+		ksu419_ctx_helpers_ready = false;
+		return ret;
+	}
+	pr_info("selinux_hide: kretprobe on sel_write_context installed (stage 2a active)\n");
+	return 0;
+}
+
+/* ===================== API exportee (inutilisee sur ce chemin) ===================== */
 
 ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
@@ -1489,8 +1626,9 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1 (validation du backup de politique)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2a (kprobe load + kretprobe context)\n");
 	ksu419_hook_load();
+	ksu419_hook_context();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
 }
@@ -1498,6 +1636,9 @@ void __init ksu_selinux_hide_init(void)
 void __exit ksu_selinux_hide_exit(void)
 {
 	cancel_delayed_work_sync(&ksu419_probe_work);
+	if (ksu419_ctx_helpers_ready)
+		unregister_kretprobe(&ksu419_ctx_krp);
+	unregister_kprobe(&ksu419_load_kp);
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
