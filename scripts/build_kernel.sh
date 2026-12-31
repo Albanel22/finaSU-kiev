@@ -1346,11 +1346,10 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1 : kprobe sur security_load_policy (capture + reconstruction backup).
- * Stage 2a : kretprobe sur sel_write_context (masquage de /sys/fs/selinux/context
- *            pour les UID applicatifs, via la politique d'origine sauvegardée).
- * sel_write_access (stage 2b) reste a faire : context_struct_compute_av est
- * une fonction statique bien plus lourde, pas encore reimplementee ici. */
+ * Stage 1 : kprobe sur security_load_policy — capture SANS dormir (pas de
+ * mutex, pas de vmalloc dans le handler : tampon preallloue a l'init).
+ * Stage 2a : kretprobe sur sel_write_context — lecture seule du backup une
+ * fois construit, SANS verrou (plus de mutation apres construction). */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/kprobes.h>
@@ -1364,18 +1363,22 @@ bool ksu_selinux_hide_running __read_mostly = false;
 
 /* ===================== Stage 1 : capture + backup ===================== */
 
+#define KSU419_CAP_CAPACITY (8 * 1024 * 1024) /* 8 Mio, large marge pour une sepolicy */
+
+static void *ksu419_cap_buf;      /* preallloue a l'init, jamais dans un handler */
 static void *ksu419_orig_data;
 static size_t ksu419_orig_len;
-static bool ksu419_orig_captured;
-static DEFINE_MUTEX(ksu419_capture_mutex);
+static atomic_t ksu419_capture_claimed = ATOMIC_INIT(0);
+static bool ksu419_orig_captured __read_mostly;
 
 static struct policydb ksu419_backup_db;
 static struct sidtab ksu419_backup_sidtab;
-static bool ksu419_backup_ready;
-static DEFINE_MUTEX(ksu419_backup_mutex);
+static bool ksu419_backup_ready __read_mostly;
+static DEFINE_MUTEX(ksu419_backup_mutex); /* uniquement pour la CONSTRUCTION (workqueue) */
 
 /* security_load_policy(struct selinux_state *, void *data, size_t len)
- * aarch64 ABI : x0=state, x1=data, x2=len */
+ * aarch64 ABI : x0=state, x1=data, x2=len
+ * IMPORTANT : ce handler ne doit JAMAIS dormir (pas de mutex, pas d'alloc). */
 static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	void *data;
@@ -1387,24 +1390,26 @@ static int ksu419_load_pre(struct kprobe *p, struct pt_regs *regs)
 	if (!data || !len)
 		return 0;
 
-	mutex_lock(&ksu419_capture_mutex);
-	if (!ksu419_orig_captured) {
-		void *copy = vmalloc(len);
+	/* Un seul capteur : le premier appel gagne, cmpxchg sans verrou. */
+	if (atomic_cmpxchg(&ksu419_capture_claimed, 0, 1) != 0)
+		return 0;
 
-		if (copy) {
-			memcpy(copy, data, len);
-			if (ksu419_orig_data)
-				vfree(ksu419_orig_data);
-			ksu419_orig_data = copy;
-			ksu419_orig_len = len;
-			ksu419_orig_captured = true;
-			pr_info("selinux_hide: captured original policy load (%zu bytes)\n",
-				len);
-		} else {
-			pr_err("selinux_hide: vmalloc capture failed\n");
-		}
+	if (!ksu419_cap_buf) {
+		pr_err("selinux_hide: capture buffer not allocated, skipping\n");
+		return 0;
 	}
-	mutex_unlock(&ksu419_capture_mutex);
+	if (len > KSU419_CAP_CAPACITY) {
+		pr_err("selinux_hide: policy blob too large (%zu > %d), skipping\n",
+		       len, KSU419_CAP_CAPACITY);
+		return 0;
+	}
+
+	memcpy(ksu419_cap_buf, data, len);
+	ksu419_orig_data = ksu419_cap_buf;
+	ksu419_orig_len = len;
+	smp_wmb();
+	WRITE_ONCE(ksu419_orig_captured, true);
+	pr_info("selinux_hide: captured original policy load (%zu bytes)\n", len);
 	return 0;
 }
 
@@ -1417,10 +1422,21 @@ static int ksu419_hook_load(void)
 {
 	int ret;
 
+	/* vmalloc ici est sain : on est dans ksu_selinux_hide_init(), contexte
+	 * normal (process/init), pas dans un handler de sonde. */
+	ksu419_cap_buf = vmalloc(KSU419_CAP_CAPACITY);
+	if (!ksu419_cap_buf) {
+		pr_err("selinux_hide: failed to preallocate %d-byte capture buffer\n",
+		       KSU419_CAP_CAPACITY);
+		return -ENOMEM;
+	}
+
 	ret = register_kprobe(&ksu419_load_kp);
 	if (ret) {
 		pr_err("selinux_hide: register_kprobe(security_load_policy) err: %d\n",
 		       ret);
+		vfree(ksu419_cap_buf);
+		ksu419_cap_buf = NULL;
 		return ret;
 	}
 	pr_info("selinux_hide: kprobe on security_load_policy installed\n");
@@ -1437,10 +1453,11 @@ static int ksu419_build_backup(void)
 		rc = 0;
 		goto out;
 	}
-	if (!ksu419_orig_captured) {
+	if (!READ_ONCE(ksu419_orig_captured)) {
 		rc = -EAGAIN;
 		goto out;
 	}
+	smp_rmb();
 
 	memset(&pf, 0, sizeof(pf));
 	pf.data = ksu419_orig_data;
@@ -1457,13 +1474,15 @@ static int ksu419_build_backup(void)
 
 	rc = policydb_load_isids(&ksu419_backup_db, &ksu419_backup_sidtab);
 	if (rc) {
-		pr_err("selinux_hide: backup policydb_load_isids failed: %d\n",
-		       rc);
+		pr_err("selinux_hide: backup policydb_load_isids failed: %d\n", rc);
 		policydb_destroy(&ksu419_backup_db);
 		goto out;
 	}
 
-	ksu419_backup_ready = true;
+	/* Plus aucune ecriture dans backup_db/backup_sidtab apres ce point :
+	 * les lectures (stage 2a) n'ont donc besoin d'aucun verrou. */
+	smp_wmb();
+	WRITE_ONCE(ksu419_backup_ready, true);
 	pr_info("selinux_hide: backup policy built (policyvers=%u)\n",
 		ksu419_backup_db.policyvers);
 	rc = 0;
@@ -1481,8 +1500,7 @@ static void ksu419_probe_fn(struct work_struct *w)
 		pr_warn("selinux_hide: no policy load captured yet, retrying in 5s\n");
 		schedule_delayed_work(&ksu419_probe_work, 5 * HZ);
 	} else if (rc) {
-		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n",
-		       rc);
+		pr_err("selinux_hide: backup build failed (%d), stage 1 stopped\n", rc);
 	} else {
 		pr_info("selinux_hide: stage 1 OK, arming stage 2a (sel_write_context)\n");
 	}
@@ -1506,7 +1524,8 @@ struct ksu419_ctx_entry_data {
 };
 
 /* sel_write_context(struct file *file, char *buf, size_t size)
- * aarch64 ABI : x0=file, x1=buf, x2=size */
+ * aarch64 ABI : x0=file, x1=buf, x2=size
+ * entry_handler : GFP_ATOMIC n'alloue jamais en dormant, c'est sain ici. */
 static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ksu419_ctx_entry_data *data = (void *)ri->data;
@@ -1521,8 +1540,6 @@ static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	    current_uid().val < 10000 || !buf || !size)
 		return 0;
 
-	/* La fonction d'origine ecrase buf avec son resultat : on garde une
-	 * copie de la chaine d'entree AVANT qu'elle ne tourne. */
 	data->saved_input = kmemdup_nul(buf, size, GFP_ATOMIC);
 	if (!data->saved_input)
 		return 0;
@@ -1531,6 +1548,9 @@ static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	return 0;
 }
 
+/* return handler : AUCUN verrou. backup_db/backup_sidtab sont immuables une
+ * fois ksu419_backup_ready passe a true (barriere smp_wmb/smp_rmb ci-dessus),
+ * donc des lectures concurrentes sans lock sont sures. */
 static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ksu419_ctx_entry_data *data = (void *)ri->data;
@@ -1542,36 +1562,36 @@ static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (!data->saved_input)
 		return 0;
 
-	mutex_lock(&ksu419_backup_mutex);
+	if (!READ_ONCE(ksu419_backup_ready)) {
+		kfree(data->saved_input);
+		return 0;
+	}
 
 	rc = ksu419_string_to_context_struct(&ksu419_backup_db, &ksu419_backup_sidtab,
 					     data->saved_input, &ctx, SECSID_NULL);
 	if (rc) {
-		/* Type/role/user inconnu de la politique d'origine (ex: domaine
-		 * injecte par KernelSU) -> on refuse comme le ferait un noyau stock. */
 		regs->regs[0] = (unsigned long)-EINVAL;
-		goto out_unlock;
+		goto out_free;
 	}
 
 	rc = ksu419_context_struct_to_string(&ksu419_backup_db, &ctx, &canon, &len);
 	context_destroy(&ctx);
 	if (rc || !canon) {
 		regs->regs[0] = (unsigned long)-EINVAL;
-		goto out_unlock;
+		goto out_free;
 	}
 
 	if (len > data->size) {
 		kfree(canon);
 		regs->regs[0] = (unsigned long)-ERANGE;
-		goto out_unlock;
+		goto out_free;
 	}
 
 	memcpy(data->buf, canon, len);
 	kfree(canon);
 	regs->regs[0] = len;
 
-out_unlock:
-	mutex_unlock(&ksu419_backup_mutex);
+out_free:
 	kfree(data->saved_input);
 	return 0;
 }
@@ -1639,6 +1659,8 @@ void __exit ksu_selinux_hide_exit(void)
 	if (ksu419_ctx_helpers_ready)
 		unregister_kretprobe(&ksu419_ctx_krp);
 	unregister_kprobe(&ksu419_load_kp);
+	if (ksu419_cap_buf)
+		vfree(ksu419_cap_buf);
 }
 
 void ksu_selinux_hide_drop_backup_if_unused(void)
