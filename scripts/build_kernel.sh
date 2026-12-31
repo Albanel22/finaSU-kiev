@@ -1346,24 +1346,22 @@ FIX18
 # ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
- * Stage 1 STABLE + stage 2 observe-only
+ * Stage 1 stable + stage 2c kprobe-skip
  *
- * Valide :
- *  - kprobe security_load_policy -> capture + backup policydb/sidtab
- *  - kprobe sel_write_context / sel_write_access -> log uid (pas de patch .text)
+ * Stage 1 : kprobe security_load_policy -> capture + backup
+ * Stage 2c : kprobe sel_write_context / sel_write_access
+ *   si uid>=10000 et backup pret :
+ *     x0 = -EOPNOTSUPP, PC = LR (retour appelant, saute le corps)
+ *   sinon : laisser executer le stock
  *
- * Abandonne sur ce device (bootloop / -ENOENT) :
- *  - ksu_patch_text / phys_from_virt (rodata et .text)
- *  - aarch64_insn_patch_text trampoline sur sel_write_*
- *
- * Prochaine piste masquage reel (2c) : emulate-and-skip kprobe
- * ou correction phys_from_virt — sans casser le boot.
+ * Pas de ksu_patch_text / pas de trampoline .text (bootloop).
  */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/kprobes.h>
 #include <linux/vmalloc.h>
 #include <linux/cred.h>
+#include <linux/ptrace.h>
 #include "ss/policydb.h"
 
 bool ksu_selinux_hide_enabled __read_mostly = false;
@@ -1478,21 +1476,35 @@ static bool ksu419_should_mask(void)
 	       current_uid().val >= 10000;
 }
 
-/* Observe only — ne modifie pas le flux (stable) */
+/*
+ * Emulate-and-skip (AArch64) :
+ *  - x0 = valeur de retour
+ *  - pc = x30 (LR) pour revenir a l'appelant sans executer le corps
+ *
+ * Sur 4.19 le single-step kprobe peut encore toucher l'insn sondee :
+ * si bootloop / anomaly, repasser en observe-only.
+ */
+static int ksu419_skip_eopnotsupp(struct pt_regs *regs, const char *what)
+{
+	if (!ksu419_should_mask())
+		return 0;
+
+	regs->regs[0] = (unsigned long)(long)-EOPNOTSUPP;
+	instruction_pointer_set(regs, regs->regs[30]);
+
+	pr_info_once("selinux_hide: %s masked via kprobe-skip (uid=%u)\n",
+		     what, current_uid().val);
+	return 0;
+}
+
 static int ksu419_ctx_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	if (ksu419_should_mask())
-		pr_info_once("selinux_hide: CONTEXT seen (uid=%u) [observe, not masked yet]\n",
-			     current_uid().val);
-	return 0;
+	return ksu419_skip_eopnotsupp(regs, "CONTEXT");
 }
 
 static int ksu419_acc_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	if (ksu419_should_mask())
-		pr_info_once("selinux_hide: ACCESS seen (uid=%u) [observe, not masked yet]\n",
-			     current_uid().val);
-	return 0;
+	return ksu419_skip_eopnotsupp(regs, "ACCESS");
 }
 
 static struct kprobe ksu419_ctx_kp = {
@@ -1521,7 +1533,7 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 	return -EOPNOTSUPP;
 }
 
-static void ksu419_enable_stage2_observe(void)
+static void ksu419_enable_stage2_skip(void)
 {
 	int ret;
 
@@ -1533,7 +1545,7 @@ static void ksu419_enable_stage2_observe(void)
 		pr_warn("selinux_hide: kprobe sel_write_context err: %d\n", ret);
 	else {
 		ksu419_ctx_kp_reg = true;
-		pr_info("selinux_hide: kprobe sel_write_context (observe)\n");
+		pr_info("selinux_hide: kprobe-skip sel_write_context installed\n");
 	}
 
 	ret = register_kprobe(&ksu419_acc_kp);
@@ -1541,10 +1553,10 @@ static void ksu419_enable_stage2_observe(void)
 		pr_warn("selinux_hide: kprobe sel_write_access err: %d\n", ret);
 	else {
 		ksu419_acc_kp_reg = true;
-		pr_info("selinux_hide: kprobe sel_write_access (observe)\n");
+		pr_info("selinux_hide: kprobe-skip sel_write_access installed\n");
 	}
 
-	pr_info("selinux_hide: stage 2 observe armed (running=1, no text patch)\n");
+	pr_info("selinux_hide: stage 2c kprobe-skip armed (running=1)\n");
 }
 
 static struct delayed_work ksu419_probe_work;
@@ -1559,13 +1571,13 @@ static void ksu419_probe_fn(struct work_struct *w)
 		pr_err("selinux_hide: backup build failed (%d), stopped\n", rc);
 	} else {
 		pr_info("selinux_hide: stage 1 OK\n");
-		ksu419_enable_stage2_observe();
+		ksu419_enable_stage2_skip();
 	}
 }
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2 observe (stable, no text patch)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2c (kprobe-skip)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
