@@ -1641,23 +1641,36 @@ struct ksu419_ctx_entry_data {
 };
 
 /* sel_write_context(struct file *file, char *buf, size_t size)
- * aarch64 ABI : x0=file, x1=buf, x2=size */
+ * aarch64 ABI : x0=file, x1=buf, x2=size
+ * Logs systématiques pour prouver les hits kretprobe. */
 static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ksu419_ctx_entry_data *data = (void *)ri->data;
 	char *buf = (char *)regs->regs[1];
 	size_t size = (size_t)regs->regs[2];
+	uid_t uid = current_uid().val;
+	bool target;
 
 	data->buf = NULL;
 	data->saved_input = NULL;
 	data->size = 0;
 
-	if (!READ_ONCE(ksu419_backup_ready) || !ksu419_current_is_masked_target() || !buf || !size)
+	target = READ_ONCE(ksu419_backup_ready) &&
+		 ksu419_current_is_masked_target() &&
+		 buf && size;
+
+	/* Log TOUJOURS le hit (même si target=0) */
+	pr_info("selinux_hide: CONTEXT entry uid=%u size=%zu target=%d\n",
+		uid, size, target ? 1 : 0);
+
+	if (!target)
 		return 0;
 
 	data->saved_input = kmemdup_nul(buf, size, GFP_ATOMIC);
-	if (!data->saved_input)
+	if (!data->saved_input) {
+		pr_warn("selinux_hide: CONTEXT entry uid=%u kmemdup failed\n", uid);
 		return 0;
+	}
 	data->buf = buf;
 	data->size = size;
 	return 0;
@@ -1670,11 +1683,15 @@ static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	char *canon = NULL;
 	u32 len = 0;
 	int rc;
+	uid_t uid = current_uid().val;
+	long orig_ret = (long)regs->regs[0];
 
 	if (!data->saved_input)
 		return 0;
 
 	if (!READ_ONCE(ksu419_backup_ready)) {
+		pr_info("selinux_hide: CONTEXT ret uid=%u skip (no backup) orig_ret=%ld\n",
+			uid, orig_ret);
 		kfree(data->saved_input);
 		return 0;
 	}
@@ -1682,6 +1699,8 @@ static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	rc = ksu419_string_to_context_struct(&ksu419_backup_db, &ksu419_backup_sidtab,
 					     data->saved_input, &ctx, SECSID_NULL);
 	if (rc) {
+		pr_info("selinux_hide: CONTEXT ret uid=%u string_to_ctx rc=%d -> -EINVAL\n",
+			uid, rc);
 		regs->regs[0] = (unsigned long)-EINVAL;
 		goto out_free;
 	}
@@ -1689,11 +1708,15 @@ static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	rc = ksu419_context_struct_to_string(&ksu419_backup_db, &ctx, &canon, &len);
 	context_destroy(&ctx);
 	if (rc || !canon) {
+		pr_info("selinux_hide: CONTEXT ret uid=%u ctx_to_string rc=%d -> -EINVAL\n",
+			uid, rc);
 		regs->regs[0] = (unsigned long)-EINVAL;
 		goto out_free;
 	}
 
 	if (len > data->size) {
+		pr_info("selinux_hide: CONTEXT ret uid=%u ERANGE need=%u have=%zu\n",
+			uid, len, data->size);
 		kfree(canon);
 		regs->regs[0] = (unsigned long)-ERANGE;
 		goto out_free;
@@ -1702,6 +1725,8 @@ static int ksu419_ctx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	memcpy(data->buf, canon, len);
 	kfree(canon);
 	regs->regs[0] = len;
+	pr_info("selinux_hide: CONTEXT masked uid=%u len=%u (was orig_ret=%ld)\n",
+		uid, len, orig_ret);
 
 out_free:
 	kfree(data->saved_input);
@@ -1770,7 +1795,7 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2a (filtre UID/domaine ksu, sans appel indirect)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2a (filtre UID/domaine ksu + logs hit)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
