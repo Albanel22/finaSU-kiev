@@ -1649,6 +1649,8 @@ void ksu_selinux_hide_handle_second_stage(void) { }
 void ksu_selinux_hide_handle_post_fs_data(void) { }
 STUBEOF
 
+sed -i 's/copy_from_user_inatomic(k, u, n)/__copy_from_user(k, u, n)/' /tmp/ksu419_stub.c
+
 python3 - "$KSU_DIR" <<'FIX19' 2>&1 | tee -a "$AUDIT"
 import os, sys
 ksu = sys.argv[1]
