@@ -1742,6 +1742,97 @@ static struct kretprobe ksu419_ctx_krp = {
 };
 static bool ksu419_ctx_kp_reg;
 
+
+/* ===================== ACCESS (même niveau que CONTEXT) ===================== */
+struct ksu419_acc_entry_data {
+	bool target;
+	char *buf;
+	size_t size;
+};
+
+static int ksu419_acc_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ksu419_acc_entry_data *data = (void *)ri->data;
+	char *buf = (char *)regs->regs[1];
+	size_t size = (size_t)regs->regs[2];
+	uid_t uid = current_uid().val;
+	bool target;
+
+	data->target = false;
+	data->buf = NULL;
+	data->size = 0;
+
+	target = READ_ONCE(ksu419_backup_ready) &&
+		 ksu419_current_is_masked_target() &&
+		 buf && size;
+
+	pr_info("selinux_hide: ACCESS entry uid=%u size=%zu target=%d\n",
+		uid, size, target ? 1 : 0);
+
+	if (!target)
+		return 0;
+
+	data->target = true;
+	data->buf = buf;
+	data->size = size;
+	return 0;
+}
+
+/*
+ * Après le calcul stock (policy live), réécriture de la réponse AV pour les
+ * cibles masquées : allowed/auditallow = 0. L'appelant ne voit plus les
+ * décisions injectées KernelSU.
+ * Format 4.19/AOSP : "%x %x %x %x %u %x"
+ * (allowed auditallow auditdeny decided seqno flags — ordre selon noyau ;
+ *  on préserve seqno si présent dans la réponse d'origine).
+ */
+static int ksu419_acc_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ksu419_acc_entry_data *data = (void *)ri->data;
+	uid_t uid = current_uid().val;
+	long orig_ret = (long)regs->regs[0];
+	unsigned int seqno = 0;
+	int n;
+
+	if (!data->target)
+		return 0;
+
+	if (!READ_ONCE(ksu419_backup_ready) || !data->buf || data->size < 16) {
+		pr_info("selinux_hide: ACCESS ret uid=%u skip (ready/buf) orig_ret=%ld\n",
+			uid, orig_ret);
+		return 0;
+	}
+
+	if (orig_ret > 0) {
+		unsigned a, b, c, d, f;
+		unsigned int s = 0;
+		if (sscanf(data->buf, "%x %x %x %x %u %x", &a, &b, &c, &d, &s, &f) >= 5)
+			seqno = s;
+	}
+
+	n = snprintf(data->buf, data->size, "%x %x %x %x %u %x",
+		     0, 0, 0xffffffff, 0xffffffff, seqno, 0);
+	if (n < 0 || (size_t)n >= data->size) {
+		regs->regs[0] = (unsigned long)-ERANGE;
+		pr_info("selinux_hide: ACCESS ret uid=%u ERANGE\n", uid);
+		return 0;
+	}
+
+	regs->regs[0] = (unsigned long)n;
+	pr_info("selinux_hide: ACCESS masked uid=%u len=%d (was orig_ret=%ld seqno=%u)\n",
+		uid, n, orig_ret, seqno);
+	return 0;
+}
+
+static struct kretprobe ksu419_acc_krp = {
+	.kp.symbol_name = "sel_write_access",
+	.entry_handler = ksu419_acc_entry,
+	.handler = ksu419_acc_ret,
+	.data_size = sizeof(struct ksu419_acc_entry_data),
+	.maxactive = 20,
+};
+static bool ksu419_acc_kp_reg;
+
 static void ksu419_enable_stage2a(void)
 {
 	int ret;
@@ -1757,12 +1848,24 @@ static void ksu419_enable_stage2a(void)
 	ret = register_kretprobe(&ksu419_ctx_krp);
 	if (ret) {
 		pr_warn("selinux_hide: kretprobe sel_write_context err: %d\n", ret);
-		return;
+	} else {
+		ksu419_ctx_kp_reg = true;
+		pr_info("selinux_hide: kretprobe sel_write_context installed\n");
 	}
-	ksu419_ctx_kp_reg = true;
-	WRITE_ONCE(ksu_selinux_hide_enabled, true);
-	WRITE_ONCE(ksu_selinux_hide_running, true);
-	pr_info("selinux_hide: kretprobe sel_write_context installed (stage 2a active, masquage reel)\n");
+
+	ret = register_kretprobe(&ksu419_acc_krp);
+	if (ret) {
+		pr_warn("selinux_hide: kretprobe sel_write_access err: %d\n", ret);
+	} else {
+		ksu419_acc_kp_reg = true;
+		pr_info("selinux_hide: kretprobe sel_write_access installed\n");
+	}
+
+	if (ksu419_ctx_kp_reg || ksu419_acc_kp_reg) {
+		WRITE_ONCE(ksu_selinux_hide_enabled, true);
+		WRITE_ONCE(ksu_selinux_hide_running, true);
+		pr_info("selinux_hide: stage 2a active (CONTEXT+ACCESS, masquage reel)\n");
+	}
 }
 
 static struct delayed_work ksu419_probe_work;
@@ -1795,7 +1898,7 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2a (filtre UID/domaine ksu + logs hit)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2a (CONTEXT+ACCESS, filtre UID/domaine ksu)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
@@ -1807,6 +1910,8 @@ void __exit ksu_selinux_hide_exit(void)
 	unregister_kprobe(&ksu419_load_kp);
 	if (ksu419_ctx_kp_reg)
 		unregister_kretprobe(&ksu419_ctx_krp);
+	if (ksu419_acc_kp_reg)
+		unregister_kretprobe(&ksu419_acc_krp);
 	WRITE_ONCE(ksu_selinux_hide_running, false);
 }
 
