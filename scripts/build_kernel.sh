@@ -5,7 +5,7 @@ GITHUB_WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
 export GITHUB_WORKSPACE
 
 FINASU_URL="${FINASU_URL:-https://github.com/LyraVoid/FinaSU.git}"
-FINASU_REF="${FINASU_REF:-28f435b1557d367438de92de08548660332f9ad0}"
+FINASU_REF="${FINASU_REF:-latest}"
 KERNEL_PIN="${KERNEL_PIN:-9426323c2acd0865fd565a6dd8a9f39f831cbec3}"
 FINASU_EXPECTED_SIZE="${FINASU_EXPECTED_SIZE:-}"
 FINASU_EXPECTED_HASH="${FINASU_EXPECTED_HASH:-}"
@@ -18,7 +18,7 @@ df -h
 
 BOOT_GDRIVE_ID="1AhWuM99TFBEBLHHPzJSjbSh3rKx7UGis"
 DTBO_GDRIVE_ID="11451aa0CCzyVtNTYOK2n6oH6E0PT-2NX"
-MGR_GDRIVE_ID="1Kb3fTIDzNH0uzRymLaQ2LPuUzS4cdA-4"
+MGR_GDRIVE_ID="1T4UVpBSsKDkSGRCbe002yFeFUspy8QPF"
 
 mkdir -p "$GITHUB_WORKSPACE/output" "$GITHUB_WORKSPACE/patches"
 AUDIT="$GITHUB_WORKSPACE/output/audit-${VER}.txt"
@@ -212,9 +212,16 @@ echo "=== Intégration FinaSU ==="
 rm -rf drivers/kernelsu FinaSU 2>/dev/null || true
 git clone "$FINASU_URL" FinaSU
 git -C FinaSU fetch --tags --force 2>/dev/null || true
+git -C FinaSU fetch origin master:refs/remotes/origin/master 2>/dev/null || true
 
 if [ "$FINASU_REF" = "latest" ] || [ -z "$FINASU_REF" ]; then
-    RESOLVED="$(git -C FinaSU tag -l 'v*' --sort=-v:refname | head -1 || true)"
+    # 1) tag de la release GitHub la plus récente (source de vérité)
+    RESOLVED="$(curl -fsSL https://api.github.com/repos/LyraVoid/FinaSU/releases/latest 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
+    # 2) fallback : plus grand tag v* local après fetch
+    if [ -z "$RESOLVED" ]; then
+        git -C FinaSU fetch --tags --force 2>/dev/null || true
+        RESOLVED="$(git -C FinaSU tag -l 'v*' --sort=-v:refname | head -1 || true)"
+    fi
     [ -z "$RESOLVED" ] && RESOLVED="$(git -C FinaSU describe --tags --abbrev=0 2>/dev/null || true)"
     [ -z "$RESOLVED" ] && RESOLVED="master"
     FINASU_REF="$RESOLVED"
