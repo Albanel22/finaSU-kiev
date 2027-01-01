@@ -1343,19 +1343,28 @@ if IF + "void ksu_destroy_sepolicy" not in c:
 FIX18
 [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
 
-# ==================== 4d. FIX 19 : selinux_hide.c stage 1 (4.19) ====================
+# ==================== 4d. FIX 19 : selinux_hide.c stage 1+2a (4.19) ====================
 cat > /tmp/ksu419_stub.c <<'STUBEOF'
 /* KSU_SELINUX_HIDE_419_GATE
  * Stage 1 : identique a la version stable (kprobe security_load_policy,
  * mutex+vmalloc dans le pre_handler -> prouve sans danger sur ce device).
- * Stage 2a : kretprobe sur sel_write_context, masquage reel. Contrairement
- * a la tentative precedente, on n'appelle plus string_to_context_struct /
- * context_struct_to_string via un pointeur resolu par kallsyms (suspect
- * numero 1 du bootloop : violation CFI probable sur un appel indirect vers
- * une fonction static). On recopie leur logique comme nos PROPRES fonctions,
- * appelees normalement -- memes briques (hashtab_search, mls_context_to_sid,
- * policydb_context_isvalid) que rules.c utilise deja avec succes ailleurs
- * dans ce driver. */
+ * Stage 2a : kretprobe sur sel_write_context, masquage reel. On n'appelle
+ * plus string_to_context_struct / context_struct_to_string via un pointeur
+ * resolu par kallsyms (suspect numero 1 du bootloop precedent : violation
+ * CFI probable sur un appel indirect vers une fonction static). On recopie
+ * leur logique comme nos PROPRES fonctions, appelees normalement -- memes
+ * briques (hashtab_search, mls_context_to_sid, policydb_context_isvalid)
+ * que rules.c utilise deja avec succes ailleurs dans ce driver.
+ *
+ * Correctif du filtre (2026-12-31) : un outil de detection de root demande
+ * le root via su AVANT d'interroger /sys/fs/selinux/context, donc le shell
+ * qui pose la question tourne en UID 0 (pas >= 10000) mais dans le domaine
+ * SELinux "ksu" injecte par KernelSU. Le filtre par UID seul exemptait donc
+ * a tort ce cas precis, qui est le seul a pouvoir reellement ouvrir ce
+ * fichier. On masque desormais pour : UID applicatif (>= 10000) OU domaine
+ * SELinux courant == "ksu" (resolu dans la politique VIVANTE, pas le backup,
+ * via les memes briques hashtab_search/sidtab_search que le reste de ce
+ * fichier et que rules.c). */
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/kprobes.h>
@@ -1467,6 +1476,52 @@ static int ksu419_build_backup(void)
 out:
 	mutex_unlock(&ksu419_backup_mutex);
 	return rc;
+}
+
+/* ===================== Resolution du domaine "ksu" (politique vivante) ===================== */
+
+static u32 ksu419_ksu_type_value;
+static bool ksu419_ksu_type_ready __read_mostly;
+
+static int ksu419_resolve_live_ksu_type(void)
+{
+	struct policydb *live_db;
+	struct type_datum *t;
+	int rc = -EAGAIN;
+
+	read_lock(&selinux_state.ss->policy_rwlock);
+	live_db = &selinux_state.ss->policydb;
+	t = hashtab_search(live_db->p_types.table, "ksu");
+	if (t) {
+		ksu419_ksu_type_value = t->value;
+		rc = 0;
+	}
+	read_unlock(&selinux_state.ss->policy_rwlock);
+	return rc;
+}
+
+/* true si le process appelant doit voir la politique d'origine :
+ * soit une appli classique (UID >= 10000), soit un shell deja eleve
+ * par KernelSU (domaine "ksu" dans la politique vivante). */
+static bool ksu419_current_is_masked_target(void)
+{
+	struct sidtab *live_sidtab;
+	struct context *ctx;
+	bool match = false;
+
+	if (current_uid().val >= 10000)
+		return true;
+
+	if (!READ_ONCE(ksu419_ksu_type_ready))
+		return false;
+
+	read_lock(&selinux_state.ss->policy_rwlock);
+	live_sidtab = selinux_state.ss->sidtab;
+	ctx = sidtab_search(live_sidtab, current_sid());
+	if (ctx && ctx->type == ksu419_ksu_type_value)
+		match = true;
+	read_unlock(&selinux_state.ss->policy_rwlock);
+	return match;
 }
 
 /* ===================== Stage 2a : masquage reel, sans appel indirect ===================== */
@@ -1597,7 +1652,7 @@ static int ksu419_ctx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	data->saved_input = NULL;
 	data->size = 0;
 
-	if (!READ_ONCE(ksu419_backup_ready) || current_uid().val < 10000 || !buf || !size)
+	if (!READ_ONCE(ksu419_backup_ready) || !ksu419_current_is_masked_target() || !buf || !size)
 		return 0;
 
 	data->saved_input = kmemdup_nul(buf, size, GFP_ATOMIC);
@@ -1664,8 +1719,17 @@ static bool ksu419_ctx_kp_reg;
 
 static void ksu419_enable_stage2a(void)
 {
-	int ret = register_kretprobe(&ksu419_ctx_krp);
+	int ret;
 
+	if (ksu419_resolve_live_ksu_type())
+		pr_warn("selinux_hide: \"ksu\" type not found yet in live policy\n");
+	else {
+		WRITE_ONCE(ksu419_ksu_type_ready, true);
+		pr_info("selinux_hide: live \"ksu\" domain resolved (type=%u)\n",
+			ksu419_ksu_type_value);
+	}
+
+	ret = register_kretprobe(&ksu419_ctx_krp);
 	if (ret) {
 		pr_warn("selinux_hide: kretprobe sel_write_context err: %d\n", ret);
 		return;
@@ -1706,7 +1770,7 @@ ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 void __init ksu_selinux_hide_init(void)
 {
-	pr_info("selinux_hide: 4.19 stage 1+2a (reimplementation locale, sans appel indirect)\n");
+	pr_info("selinux_hide: 4.19 stage 1+2a (filtre UID/domaine ksu, sans appel indirect)\n");
 	ksu419_hook_load();
 	INIT_DELAYED_WORK(&ksu419_probe_work, ksu419_probe_fn);
 	schedule_delayed_work(&ksu419_probe_work, 10 * HZ);
@@ -1756,7 +1820,7 @@ if MARK not in c:
              + stub_419
              + "#endif\n")
     open(p, "w").write(new_c)
-    print("✅ selinux_hide.c : stage 1 (capture + reconstruction backup policy) installé")
+    print("✅ selinux_hide.c : stage 1+2a (filtre UID/domaine ksu) installé")
 else:
     print("ℹ️ selinux_hide.c : déjà corrigé")
 FIX19
