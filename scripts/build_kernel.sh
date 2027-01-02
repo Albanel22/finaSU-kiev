@@ -1778,6 +1778,114 @@ else:
 FIX19
 [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
 
+# ==================== 4d2. FIX 19b : forcer selinux_hide sur LEGACY 4.19 ====================
+# FinaSU 2.3.x compat/legacy.mk :
+#  - retire feature/selinux_hide.o si layout SELinux "global" (4.19)
+#  - définit KSU_LEGACY_SELINUX → selinux_hide.h rend ksu_selinux_hide_init() vide
+# Sans ça, le stub FIX19 est compilé nulle part / jamais appelé.
+python3 - "$KSU_DIR" <<'FIX19B' 2>&1 | tee -a "$AUDIT"
+import os, re, sys
+ksu = sys.argv[1]
+
+# 1) legacy.mk : ne plus filter-out selinux_hide.o
+legacy = os.path.join(ksu, "compat/legacy.mk")
+if os.path.isfile(legacy):
+    c = open(legacy).read()
+    o = c
+    # Neutralise les filter-out de selinux_hide.o
+    c = c.replace(
+        "kernelsu-objs := $(filter-out feature/selinux_hide.o,$(kernelsu-objs))",
+        "# KSU419: keep feature/selinux_hide.o\n# kernelsu-objs := $(filter-out feature/selinux_hide.o,$(kernelsu-objs))",
+    )
+    c = c.replace(
+        "kernelsu-objs := $(filter-out hook/lsm_hook.o feature/selinux_hide.o,$(kernelsu-objs))",
+        "kernelsu-objs := $(filter-out hook/lsm_hook.o,$(kernelsu-objs))\n# KSU419: keep feature/selinux_hide.o despite KSU_NO_LSM_HOOKS",
+    )
+    if c != o:
+        open(legacy, "w").write(c)
+        print("✅ legacy.mk : selinux_hide.o conservé sur LEGACY")
+    else:
+        print("ℹ️ legacy.mk : pas de filter-out selinux_hide trouvé (déjà patché ?)")
+else:
+    print("⚠️ compat/legacy.mk absent")
+
+# 2) selinux_hide.h : init réel même sous KSU_LEGACY_SELINUX / KSU_NO_LSM_HOOKS
+hdr = os.path.join(ksu, "feature/selinux_hide.h")
+if os.path.isfile(hdr):
+    c = open(hdr).read()
+    if "KSU_SELINUX_HIDE_419_FORCE" not in c:
+        old = """#if defined(KSU_LEGACY_SELINUX) || defined(KSU_NO_LSM_HOOKS)
+static inline void ksu_selinux_hide_init(void)
+{
+}
+static inline void ksu_selinux_hide_exit(void)
+{
+}
+static inline void ksu_selinux_hide_drop_backup_if_unused(void)
+{
+}
+static inline void ksu_selinux_hide_handle_second_stage(void)
+{
+}
+static inline void ksu_selinux_hide_handle_post_fs_data(void)
+{
+}
+#else
+"""
+        new = """#if (defined(KSU_LEGACY_SELINUX) || defined(KSU_NO_LSM_HOOKS)) && !defined(KSU_SELINUX_HIDE_419_FORCE)
+static inline void ksu_selinux_hide_init(void)
+{
+}
+static inline void ksu_selinux_hide_exit(void)
+{
+}
+static inline void ksu_selinux_hide_drop_backup_if_unused(void)
+{
+}
+static inline void ksu_selinux_hide_handle_second_stage(void)
+{
+}
+static inline void ksu_selinux_hide_handle_post_fs_data(void)
+{
+}
+#else
+"""
+        if old not in c:
+            sys.exit("❌ ancre selinux_hide.h LEGACY introuvable")
+        open(hdr, "w").write(c.replace(old, new, 1))
+        print("✅ selinux_hide.h : init réel si KSU_SELINUX_HIDE_419_FORCE")
+    else:
+        print("ℹ️ selinux_hide.h : déjà forcé")
+else:
+    sys.exit("❌ feature/selinux_hide.h absent")
+
+# 3) Kbuild : flag de force + garantir l'objet
+kbuild = os.path.join(ksu, "Kbuild")
+if os.path.isfile(kbuild):
+    c = open(kbuild).read()
+    if "KSU_SELINUX_HIDE_419_FORCE" not in c:
+        # Après include legacy.mk
+        needle = "include $(KSU_KERNEL_DIR)/compat/legacy.mk"
+        if needle not in c:
+            sys.exit("❌ include legacy.mk introuvable dans Kbuild")
+        inject = (
+            needle
+            + "\n# KSU419: force local selinux_hide stub on 4.19 legacy layouts\n"
+            + "ccflags-y += -DKSU_SELINUX_HIDE_419_FORCE=1\n"
+            + "ifeq ($(filter feature/selinux_hide.o,$(kernelsu-objs)),)\n"
+            + "kernelsu-objs += feature/selinux_hide.o\n"
+            + "endif\n"
+        )
+        c = c.replace(needle, inject, 1)
+        open(kbuild, "w").write(c)
+        print("✅ Kbuild : KSU_SELINUX_HIDE_419_FORCE + selinux_hide.o forcé")
+    else:
+        print("ℹ️ Kbuild : force déjà présent")
+else:
+    sys.exit("❌ Kbuild absent")
+FIX19B
+[ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+
 # ==================== 4e. FIX 20 : pmd_leaf/pud_leaf manquants (4.19 arm64) ====================
 python3 - "$KSU_DIR" <<'FIX20' 2>&1 | tee -a "$AUDIT"
 import os, sys
